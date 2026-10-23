@@ -1,0 +1,14 @@
+name: scorer
+channels: [conda-forge]
+dependencies:
+  - python=3.12
+  - regex          # fuzzy/edit-distance anchor matching; the only hard dependency
+  - numpy
+  - scipy         # ambient.py needs betabinom; was an undeclared hard dependency
+  - pandas
+  - matplotlib
+  - anndata        # for `attach`
+  - h5py           # lets the app preview obs_names without loading the matrix
+  - streamlit>=1.37   # >=1.37 for stable st.fragment(run_every=...)
+  - watchdog       # stops Streamlit's file watcher busy-polling on macOS
+  - pigz           # open_reads prefers it; materially faster on a 10 GB input

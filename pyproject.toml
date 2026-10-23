@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scorer"
+dynamic = ["version"]
+description = "Assign lentiviral clone barcodes (sCORE / FlexTrack) to 10x cell barcodes"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Marco Mühlbauer" }]
+keywords = ["single-cell", "lineage tracing", "clone barcodes", "10x Genomics", "nanopore"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Operating System :: OS Independent",
+]
+# numpy/pandas/scipy are NOT optional: `assign --method ambient` and `spatial` import them,
+# and ambient.py needs scipy.stats.betabinom. Declaring only `regex` shipped a wheel on which
+# four of nine subcommands died with ModuleNotFoundError.
+dependencies = ["regex", "numpy", "pandas", "scipy"]
+
+[project.optional-dependencies]
+h5ad = ["anndata"]
+plots = ["matplotlib>=3.5"]
+app = ["scorer[h5ad,plots]", "streamlit>=1.37", "h5py", "watchdog"]
+all = ["scorer[app]"]
+
+[project.urls]
+Homepage = "https://github.com/muehlbauerm/scorer"
+Issues = "https://github.com/muehlbauerm/scorer/issues"
+
+[project.scripts]
+scorer = "scorer.cli:main"
+
+[tool.setuptools]
+packages = ["scorer"]
+
+[tool.setuptools.dynamic]
+version = { attr = "scorer.__version__" }
+
+[tool.setuptools.package-data]
+scorer = ["constructs.json", "refs/*.fa", "assets/*.png"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

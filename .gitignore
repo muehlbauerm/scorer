@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# pipeline outputs -- everything here is regenerable from the FASTQs
+*.cb_clone_umi.tsv
+*.clone_assignment.tsv
+*.umi_matrix.tsv
+*_qc.json
+sim/
+results/
+figures/
+
+# app state
+.scorer_jobs/
+tmp/
