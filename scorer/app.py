@@ -795,38 +795,44 @@ with tab_run:
             if job.state() == "done" and counts and os.path.exists(counts):
                 st.divider()
                 st.subheader("Call one clone per cell")
-                # Recommend from the data, with the rule assign itself uses: the ambient method
-                # needs a pool of near-empty droplets to estimate the background. Where it has
-                # to widen past AMBIENT_RELIABLE_MAX_UMI it is pooling real cells, and calls 0.
+                # Recommend from the data, with the rule `assign --method auto` applies
+                # (cli.recommend_method): ambient needs a pool of near-empty droplets to estimate
+                # the background; past AMBIENT_RELIABLE_MAX_UMI that pool holds real cells.
                 import pandas as pd
-                from scorer import ambient as amb
-                from scorer.cli import AMBIENT_RELIABLE_MAX_UMI
+                from scorer.cli import recommend_method
                 pairs = pd.read_csv(counts, sep="\t", usecols=["cell_barcode", "clone_barcode",
                                                                "n_umi"])
-                _, thresh, pooled, n_drop = amb.estimate_ambient(
-                    pairs.groupby("cell_barcode")["n_umi"].sum(), pairs)
-                ambient_ok = thresh <= AMBIENT_RELIABLE_MAX_UMI
-                rec = "ambient" if ambient_ok else "dominance"
-                if ambient_ok:
-                    st.caption(f"{n_drop:,} near-empty droplets (at most {thresh} UMIs) give the "
-                               "ambient method a clean background, so it is recommended.")
-                else:
-                    st.caption(f"Too few near-empty droplets: the background would have to come "
-                               f"from droplets with up to {thresh} UMIs, which include real "
-                               "cells, so the ambient method would call almost nothing. "
-                               "Dominance is recommended for this library.")
+                rec = recommend_method(pairs, min_bc_total_umi=3)
+                del pairs
+                METHOD_HELP = {
+                    "ambient": "Tests each clone against the background of near-empty droplets "
+                               "(one-sided beta-binomial, FDR 1%). Calls a cell when exactly one "
+                               "clone is more abundant than the background predicts. Best for real "
+                               "10x libraries; needs many near-empty droplets.",
+                    "dominance": "Calls the top clone when it holds at least 70% of the cell's "
+                                 "clone UMIs and the runner-up under 20%. Simple, but shallow "
+                                 "droplets of background pass it, and deep cells drift towards the "
+                                 "background mix and stop being called.",
+                    "majority": "Calls whichever clone has the most UMIs (a tie for the top stays "
+                                "uncalled). Calls nearly every barcode with at least 3 UMIs, "
+                                "including droplets that hold only background; use it only when "
+                                "the background is known to be negligible.",
+                }
                 method = st.radio(
-                    "Calling method", ["ambient", "dominance"], horizontal=True,
-                    index=["ambient", "dominance"].index(rec),
-                    format_func=lambda m: m + (" (recommended)" if m == rec else ""),
-                    help="Every droplet carries some free-floating barcode RNA. Dominance "
-                         "calls the clone that holds most of a cell's UMIs, so a deeply "
-                         "sequenced cell drifts towards the ambient mix and stops being "
-                         "called. Ambient tests each clone against that background instead. "
-                         "On the 30-cycle test library dominance assigned 0.1% of cells with "
-                         "100 or more UMIs, ambient 25.7%. Ambient needs many near-empty "
-                         "droplets to estimate that background, which a real 10x library has "
-                         "and a heavily filtered or simulated one may not.")
+                    "Calling method", ["ambient", "dominance", "majority"], horizontal=True,
+                    index=["ambient", "dominance", "majority"].index(rec["method"]),
+                    format_func=lambda m: m + (" (recommended)" if m == rec["method"] else ""),
+                    help="Every droplet carries some free-floating barcode RNA, the background. "
+                         "The three methods differ in how they separate a cell's own clone from "
+                         "it. On the 30-cycle test library dominance assigned 0.1% of cells with "
+                         "100 or more UMIs, ambient 25.7%.")
+                st.caption(f"**Recommended: {rec['method']}.** {rec['reason']}")
+                st.caption(f"**{method}:** {METHOD_HELP[method]}")
+                if method == "majority":
+                    st.warning("Majority calls background-only droplets too. Check the calls "
+                               "against cells that cannot carry the barcode before using them.")
+                for w in rec["warnings"]:
+                    st.warning(w)
                 if st.button("Call clones", type="primary"):
                     prefix = counts[: -len(".cb_clone_umi.tsv")]
                     with st.spinner("calling…"):
@@ -839,7 +845,10 @@ with tab_run:
                         calls = q.get("calls", {})
                         a1, a2, a3 = st.columns(3)
                         a1.metric("cells assigned", f"{calls.get('assigned', 0):,}")
-                        a2.metric("multiplets", f"{calls.get('multiplet', 0):,}")
+                        if method == "majority":
+                            a2.metric("ties for the top", f"{calls.get('tie', 0):,}")
+                        else:
+                            a2.metric("multiplets", f"{calls.get('multiplet', 0):,}")
                         a3.metric("distinct clones", f"{q.get('distinct_clones', 0):,}")
                         st.success(f"wrote {prefix}.clone_assignment.tsv; it is now filled "
                                    "in on the Merge tab.")

@@ -32,6 +32,8 @@ CALL_COLORS = {
     "multiplet": "#DA7C30",
     "ambiguous": "#6B4C9A",
     "low_umi": "#8E8B87",
+    "tie": "#B5A99A",
+    "not_enriched": "#A9B2BC",
     "no_signal": "#C7C7C7",
 }
 INK = "#1F2933"
@@ -337,7 +339,8 @@ def call_breakdown(assign_qc, colors=None):
     """Cells per call category."""
     c = {**CALL_COLORS, **(colors or {})}
     calls = assign_qc["calls"]
-    order = [k for k in ("assigned", "multiplet", "ambiguous", "low_umi", "no_signal")
+    order = [k for k in ("assigned", "multiplet", "ambiguous", "tie", "not_enriched", "low_umi",
+                         "no_signal")
              if k in calls] + [k for k in calls if k not in CALL_COLORS]
     vals = [calls[k] for k in order]
     total = sum(vals) or 1

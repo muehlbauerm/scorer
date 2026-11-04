@@ -242,9 +242,9 @@ shown and can be changed, since the two use different error correction.
 Error correction sits in a collapsed panel on the Run tab, set to the recommended values for
 the detected platform. Each setting's help text gives the measurement behind its default, and
 a setting only reaches the command when you change it. After the extraction finishes, the Run
-tab calls one clone per cell and hands the result to the Merge tab. It pre-selects the calling
-method from the data: the ambient method when the library has enough near-empty droplets to
-estimate the background, dominance when it does not, with the reason shown.
+tab calls one clone per cell and hands the result to the Merge tab. You choose ambient,
+dominance or majority; the app pre-selects one by the `assign --method auto` rule, shows why,
+and warns when one clone dominates the background.
 
 Construct on the Input tab lists the bundled constructs plus Custom, which asks for a
 name, the 5′ anchor (at least 10 nt), the 3′ anchor (at least 8 nt) and the barcode
@@ -374,6 +374,54 @@ If your library was sequenced as single long reads, use `ont-scan` and `ont-extr
 steps 1 and 2. They write the same counts table, so steps 3 to 5 are unchanged. See
 [Nanopore (long reads)](#nanopore-long-reads).
 
+### How extraction finds the three barcodes
+
+Each enriched molecule carries three variable sequences, the cell barcode, the UMI and the
+clone barcode, between constant flanks. Extraction locates the flanks and reads the sequence
+beside or between them:
+
+```
+Read1 (22) | cell barcode (16) | UMI (12) | polyT ... transcript ... | up-anchor | clone | down-anchor | Read2
+```
+
+For `sCORE` the up-anchor is `GATCCGTCGAGGGCCGCAGC`, the clone barcode 9 nt and the
+down-anchor `ACCTTTAAGACC`.
+
+**Short reads (`extract`).** R1 bases 1-16 are the cell barcode and 17-28 the UMI. The clone
+barcode is the `barcode_len` bases after the up-anchor in R2 (exact or ≤ 2 substitutions; R2
+forward, then reverse-complemented), and the down-anchor must follow it directly. Indels are
+not allowed, because they would shift the window without trace. A cell barcode is kept if it
+is on the 10x whitelist or has exactly one whitelisted neighbour one substitution away.
+
+**Long reads (`ont-extract`).** One read holds the whole molecule, in either orientation and
+with indels, so every element is found by search. Anchors match with about one edit per six
+bases, seeded by exact k-mers; the clone barcode is the span between them (7-11 nt for a 9 nt
+barcode). The cell barcode and UMI are the 20-36 nt block between the 22 nt Read1 sequence and
+the polyT: the first 16 bases are the cell barcode, the rest the UMI. An exact hit on the 3.7M
+10x whitelist is accepted; a miss is corrected to the one exact-hit barcode of the run within
+2 edits, or dropped.
+
+**Both paths** fold a clone barcode into a neighbour one edit away and ≥ 5× more abundant
+(`--merge-ratio`), and a UMI into a more frequent UMI one error away in the same cell-clone
+pair. The output, `*.cb_clone_umi.tsv` (one row per cell-clone pair with its UMI count), is
+the only input to `assign`.
+
+`*.extract_qc.json` counts each lost read under the first step it failed:
+
+| failure | the read |
+|---|---|
+| `no_up_anchor` | holds no clone-barcode site (off-target product, primer dimer or plain cDNA) |
+| `no_down_anchor`, `bad_3p_anchor` | lacks the down-anchor after the barcode |
+| `bad_barcode_span`, `read_too_short` | has a clone barcode of the wrong length, or ends inside it |
+| `n_in_barcode`, `n_in_umi` | has an N in the clone barcode or UMI |
+| `no_read1`, `no_polyt`, `bad_segment_len`, `r1_too_short` | lacks a complete cell barcode and UMI |
+| `cell_bc_not_in_whitelist`, `cell_bc_uncorrectable` | has a cell barcode that matches no 10x barcode after correction |
+| `clone_bc_unmatched` | has a clone barcode absent from the construct's whitelist (whitelisted constructs only) |
+
+On the 10-cycle sCORE Nanopore library, 407,200 of 1,969,426 reads (20.7%) carried both
+barcodes; 1,429,045 (72.6%) lacked the up-anchor and 24,289 (1.2%) had an uncorrectable cell
+barcode.
+
 ### When something looks wrong
 
 | symptom | where to look |
@@ -460,9 +508,24 @@ A 55 µm spot covers 1-10 cells, so two clones at one spot is expected and is no
 
 ### Choosing a calling method
 
-`assign --method dominance` (the default) calls the top clone when it holds
+`assign --method dominance` calls the top clone when it holds
 `--min-frac` of a cell's UMIs. `--method ambient` instead tests whether a clone is
-present in more copies than the background alone would put there.
+present in more copies than the background alone would put there. `--method majority`
+calls whichever clone has the most UMIs (a plurality; a tie for the top stays uncalled).
+`--method auto`, the default, picks ambient when the library has enough near-empty droplets to
+estimate the background and dominance otherwise, and records the choice and its reason in
+`*.assign_qc.json`. The default was dominance before; pass `--method dominance` to reproduce
+older runs.
+
+| method | calls a cell when | use it for |
+|---|---|---|
+| `ambient` | exactly one clone is enriched over the near-empty-droplet background (FDR) | real 10x libraries; recommended whenever enough near-empty droplets exist |
+| `dominance` | the top clone holds ≥ `--min-frac` and no runner-up reaches `--multiplet-frac` | libraries with too few near-empty droplets (filtered or simulated) |
+| `majority` | the top clone has more UMIs than the runner-up | libraries with negligible background only: it also calls droplets that hold nothing but background |
+
+On the 10-cycle PDX library, majority called 575 of 1,403 mouse host cells (41%), which cannot
+carry the barcode, and 19,745 of its 25,660 calls (77%) fell on barcodes that are not cells;
+ambient called 33 of 1,403 mouse cells (2.4%).
 
 **Plot the assignment rate against cell depth.** Bin the cells in
 `*.clone_assignment.tsv` by `total_umi` and take the fraction called `assigned` in
@@ -495,14 +558,18 @@ clone enriched) and `not_enriched`. A `top_q` column carries the best q-value pe
 
 **Limitation:** a clone that makes up most of the ambient pool needs a large excess
 before it can be called. In the library above, one clone was 64% of the ambient pool,
-so cells carrying it were harder to detect than cells carrying a rare clone.
+so cells carrying it were harder to detect than cells carrying a rare clone. `assign`
+warns when one clone is 50% or more of the background; such a clone can rise at most
+1/share times above it, so dominance or majority calls of it are indistinguishable from
+droplets holding only background.
 
 ### Calls
 
 Dominance calls: `assigned` · `multiplet` (a runner-up holding at least `--min-umi`
 UMIs and at or above `--multiplet-frac` of the cell, so two integrations or a doublet) ·
 `ambiguous` (no barcode reaches `--min-frac`) · `low_umi` (the top barcode is below
-`--min-umi`). Defaults are `--min-umi 3 --min-frac 0.7 --multiplet-frac 0.2`. The
+`--min-umi`). Defaults are `--min-umi 3 --min-frac 0.7 --multiplet-frac 0.2`.
+Majority calls: `assigned` · `tie` (two clones share the top count) · `low_umi`. The
 assignment table keeps the runner-up and the fractions, so thresholds can be revisited
 without re-running.
 

@@ -534,6 +534,87 @@ def _check_input_progress(tmp):
         assert track.fraction() == 1.0, f"{kind}: fraction after the last file: {track.fraction()}"
 
 
+def _write_counts(path, rows):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("cell_barcode\tclone_barcode\tn_umi\tn_reads\n")
+        for cb, bc, n in rows:
+            fh.write(f"{cb}\t{bc}\t{n}\t{n}\n")
+
+
+def _assign(counts, out, method):
+    r = subprocess.run([sys.executable, "-m", "scorer.cli", "assign", "--counts", str(counts),
+                        "--out", str(out), "--method", method],
+                       capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode == 0, f"assign --method {method} failed:\n{r.stderr[-2000:]}"
+    calls = {}
+    with open(f"{out}.clone_assignment.tsv", encoding="utf-8") as fh:
+        head = fh.readline().rstrip("\n").split("\t")
+        for line in fh:
+            f = dict(zip(head, line.rstrip("\n").split("\t")))
+            calls[f["cell_barcode"]] = (f["call"], f["clone"])
+    qc = json.loads(pathlib.Path(f"{out}.assign_qc.json").read_text())
+    return calls, qc, r.stderr
+
+
+def _check_calling_methods(tmp):
+    """majority = plurality with ties uncalled; auto follows the app's rule; the background warning.
+
+    A hand-built library: 10,000 near-empty droplets of 3 UMIs drawn from a background that is
+    80% clone AAA (enough UMIs for the ambient pool at its default depth), 40 cells of a rare clone
+    CCC over that background, and three probe cells: a plurality, a tie and a 2-UMI droplet.
+    """
+    import random
+    tmp = pathlib.Path(tmp)
+    rnd = random.Random(7)
+    bg = ["AAAAAAAAA"] * 80 + ["GGGGGGGGG"] * 15 + ["CCCCCCCCC"] * 5
+    rows = []
+    for i in range(10_000):
+        draw = collections_counter(rnd.choice(bg) for _ in range(3))
+        rows += [(f"E{i:06d}", bc, n) for bc, n in draw.items()]
+    for i in range(40):
+        draw = collections_counter(rnd.choice(bg) for _ in range(10))
+        draw["CCCCCCCCC"] = draw.get("CCCCCCCCC", 0) + 30
+        rows += [(f"C{i:06d}", bc, n) for bc, n in draw.items()]
+    rows += [("PLURALITY", "AAAAAAAAA", 4), ("PLURALITY", "GGGGGGGGG", 3),
+             ("PLURALITY", "CCCCCCCCC", 3),
+             ("TIE", "AAAAAAAAA", 5), ("TIE", "GGGGGGGGG", 5),
+             ("SHALLOW", "GGGGGGGGG", 2)]
+    counts = tmp / "lib.cb_clone_umi.tsv"
+    _write_counts(counts, rows)
+
+    maj, qm, _ = _assign(counts, tmp / "maj", "majority")
+    assert maj["PLURALITY"] == ("assigned", "AAAAAAAAA"), maj["PLURALITY"]
+    assert maj["TIE"] == ("tie", ""), maj["TIE"]
+    assert maj["SHALLOW"][0] == "low_umi", maj["SHALLOW"]
+    assert qm["method"] == "majority" and qm["method_requested"] == "majority"
+    # majority calls the background itself: most 3-UMI empty droplets get a clone
+    empties = [v for k, v in maj.items() if k.startswith("E")]
+    assert sum(c == "assigned" for c, _ in empties) / len(empties) > 0.5
+
+    dom, _, _ = _assign(counts, tmp / "dom", "dominance")
+    # dominance refuses the same cell: its runner-up holds 30% (>= --multiplet-frac 0.2)
+    assert dom["PLURALITY"] == ("multiplet", ""), dom["PLURALITY"]
+
+    auto, qa, err = _assign(counts, tmp / "auto", "auto")
+    assert qa["method"] == "ambient" and qa["method_requested"] == "auto", qa["method"]
+    assert qa["recommendation"]["top_background_clone"] == "AAAAAAAAA"
+    assert "WARNING" in err and "AAAAAAAAA makes up" in err, err[-1500:]
+    called = [v for k, v in auto.items() if k.startswith("C") and v[0] == "assigned"]
+    assert len(called) >= 30 and all(c == "CCCCCCCCC" for _, c in called), called[:5]
+
+    # no near-empty droplets at all: auto must fall back to dominance, as the app recommends
+    deep = [(cb, bc, n * 10) for cb, bc, n in rows if cb.startswith("C")]
+    counts2 = tmp / "deep.cb_clone_umi.tsv"
+    _write_counts(counts2, deep)
+    _, qd, err2 = _assign(counts2, tmp / "deep", "auto")
+    assert qd["method"] == "dominance", (qd["method"], err2[-800:])
+
+
+def collections_counter(it):
+    import collections
+    return dict(collections.Counter(it))
+
+
 try:                                    # pytest collects these; plain python skips the decorator
     import pytest
 
@@ -576,6 +657,9 @@ try:                                    # pytest collects these; plain python sk
 
     def test_string_joins_keep_their_spaces():
         _check_string_joins()
+
+    def test_calling_methods(tmp_path):
+        _check_calling_methods(tmp_path)
 except ImportError:                     # pragma: no cover - only when pytest is absent
     pass
 
@@ -643,5 +727,10 @@ if __name__ == "__main__":
         _check_string_joins(); print("PASS  string joins keep their spaces")
     except AssertionError as e:
         fails.append("string_joins"); print(f"FAIL  string joins\n{e}")
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            _check_calling_methods(d); print("PASS  majority, dominance and auto calling")
+        except AssertionError as e:
+            fails.append("calling_methods"); print(f"FAIL  calling methods\n{e}")
     print(("FAILED: " + ", ".join(fails)) if fails else "\nALL TESTS PASSED")
     sys.exit(1 if fails else 0)

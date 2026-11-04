@@ -714,6 +714,10 @@ def collapse_umis(umis):
 
 
 AMBIENT_RELIABLE_MAX_UMI = 10
+# A clone above this share of the background cannot rise far above it: its cells are rarely called
+# by the ambient test, and dominance / majority call it in droplets that hold only background.
+BACKGROUND_DOMINANT_SHARE = 0.5
+METHODS = ("dominance", "ambient", "majority")
 
 
 def collapse_umis_edit(umis, max_dist=1):
@@ -980,6 +984,48 @@ def _assign_ambient(args, per_cell):
                         "concentration": float(theta), "fdr": args.fdr}
 
 
+def recommend_method(pairs, ambient_max_umi=3, min_bc_total_umi=0):
+    """Pick a calling method from the data: the rule the app shows and `--method auto` applies.
+
+    The ambient test needs a background made only of empty droplets. `estimate_ambient` widens
+    its pool until it holds enough UMIs; once it passes AMBIENT_RELIABLE_MAX_UMI the pool holds
+    real cells, the test has no clean null and calls almost nothing, so dominance is recommended.
+    Majority is never recommended: it calls the most abundant clone of every droplet, soup-only
+    droplets included, and is offered for libraries whose background is known to be negligible.
+
+    `pairs` is a (cell_barcode, clone_barcode, n_umi) DataFrame. Returns a dict with the method,
+    the reason in words, warnings, and the background pool the decision was made on.
+    """
+    from . import ambient as amb
+    if min_bc_total_umi > 0:
+        bt = pairs.groupby("clone_barcode")["n_umi"].transform("sum")
+        pairs = pairs[bt >= min_bc_total_umi]
+    totals = pairs.groupby("cell_barcode")["n_umi"].sum()
+    prof, thresh, pooled, n_drop = amb.estimate_ambient(totals, pairs, max_umi=ambient_max_umi)
+    ok = thresh <= AMBIENT_RELIABLE_MAX_UMI and pooled > 0
+    top = prof.sort_values(ascending=False) if len(prof) else prof
+    top_clone = str(top.index[0]) if len(top) else ""
+    top_share = float(top.iloc[0]) if len(top) else 0.0
+    if ok:
+        reason = (f"{n_drop:,} near-empty droplets (at most {thresh} clone UMIs, {pooled:,} UMIs) "
+                  "give the ambient test a clean background.")
+    else:
+        reason = (f"Too few near-empty droplets: the background would have to come from droplets "
+                  f"with up to {thresh} clone UMIs, which include real cells, so the ambient test "
+                  "would call almost nothing.")
+    warnings = []
+    if top_share >= BACKGROUND_DOMINANT_SHARE:
+        warnings.append(
+            f"{top_clone} makes up {100 * top_share:.0f}% of the background. A cell of this clone "
+            f"can rise at most {1 / top_share:.1f} times above it, so the ambient test rarely "
+            "calls its cells, and dominance and majority calls of it cannot be told apart from "
+            "droplets that hold only background.")
+    return {"method": "ambient" if ok else "dominance", "reason": reason, "warnings": warnings,
+            "ambient_threshold_umi": int(thresh), "ambient_droplets": int(n_drop),
+            "ambient_umis": int(pooled), "top_background_clone": top_clone,
+            "top_background_share": round(top_share, 4)}
+
+
 def cmd_assign(args):
     per_cell = collections.defaultdict(dict)
     with open(args.counts, encoding="utf-8") as fh:
@@ -1008,6 +1054,22 @@ def cmd_assign(args):
             log(f"dropped {len(drop):,} clone barcodes seen with "
                 f"< {args.min_bc_total_umi} UMIs library-wide")
 
+    requested = args.method
+    rec = None
+    if per_cell:
+        import pandas as pd
+        pairs = pd.DataFrame([(cb, b, n) for cb, d in per_cell.items() for b, n in d.items()],
+                             columns=["cell_barcode", "clone_barcode", "n_umi"])
+        rec = recommend_method(pairs, ambient_max_umi=args.ambient_max_umi)
+        del pairs
+    if requested == "auto":
+        if rec is None:
+            raise SystemExit(f"{args.counts} holds no clone UMIs; nothing to call.")
+        args.method = rec["method"]
+        log(f"--method auto: {args.method}. {rec['reason']}")
+    for w in (rec or {}).get("warnings", []):
+        log(f"  WARNING: {w}")
+
     extra_qc = None
     if args.method == "ambient":
         rows, calls, extra_qc = _assign_ambient(args, per_cell)
@@ -1021,6 +1083,10 @@ def cmd_assign(args):
             frac = ntop / total
             if ntop < args.min_umi:
                 call, assigned = "low_umi", ""
+            elif args.method == "majority":
+                # plurality: the clone with the most UMIs wins, whatever its share; a tie for the
+                # top stays uncalled rather than being broken by barcode order
+                call, assigned = ("tie", "") if nsecond == ntop else ("assigned", top)
             elif nsecond >= args.min_umi and nsecond / total >= args.multiplet_frac:
                 call, assigned = "multiplet", ""
             elif frac < args.min_frac:
@@ -1080,7 +1146,8 @@ def cmd_assign(args):
         print(f"      {matrix_path}")
 
     with open(args.out + ".assign_qc.json", "w", encoding="utf-8") as fh:
-        json.dump({"method": args.method, "ambient": extra_qc,
+        json.dump({"method": args.method, "method_requested": requested,
+                   "recommendation": rec, "ambient": extra_qc,
                    "cells_with_signal": n, "calls": dict(calls),
                    "distinct_clones": len(clones),
                    "clone_sizes": dict(clones.most_common(200)),
@@ -1892,11 +1959,17 @@ def main():
     s = sub.add_parser("assign", help="call one clone per cell from the counts table")
     s.add_argument("--counts", required=True, help="*.cb_clone_umi.tsv from extract")
     s.add_argument("--out", required=True, help="output prefix")
-    s.add_argument("--method", choices=("dominance", "ambient"), default="dominance",
-                   help="dominance: the top clone must hold --min-frac of the cell. "
+    s.add_argument("--method", choices=METHODS + ("auto",), default="auto",
+                   help="auto (default): ambient when the library has enough near-empty "
+                        "droplets to estimate the background, otherwise dominance (the rule the "
+                        "app recommends; the choice and reason are logged and kept in "
+                        "*.assign_qc.json). "
+                        "dominance: the top clone must hold --min-frac of the cell. "
                         "ambient: the clone must be enriched over the ambient profile. "
-                        "Use ambient when the assignment rate falls as cells get "
-                        "deeper -- that is contamination, not weak data.")
+                        "majority: the clone with the most UMIs wins (a plurality; a tie for "
+                        "the top stays uncalled); it also calls droplets that hold only "
+                        "background. Use ambient when the assignment rate falls as "
+                        "cells get deeper -- that is contamination, not weak data.")
     s.add_argument("--fdr", type=float, default=0.01,
                    help="ambient method: FDR across all (cell, clone) tests (default 0.01)")
     s.add_argument("--ambient-max-umi", type=int, default=3,
