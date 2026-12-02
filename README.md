@@ -203,6 +203,9 @@ If you do not know which one matches your reads, run `scan`, or look at the scan
 it reports the fraction of cell barcodes hitting each candidate list, and the right one is 
 obvious.
 
+**`samtools` on PATH** is needed only by `--bam`, and only then. Install it from bioconda
+(`conda install -c bioconda samtools`) or Homebrew. Everything else in scorer runs without it.
+
 **`pigz` or `gzip` on PATH** makes reading gzipped FASTQs several times faster. Neither is
 required; without them a slower pure-Python path is used automatically. macOS and most Linux
 images already have `gzip`. On Windows, install `pigz` from conda-forge or MSYS2 if you are
@@ -373,6 +376,11 @@ as text; the functions in `scorer/plots.py` are importable if you want to restyl
 If your library was sequenced as single long reads, use `ont-scan` and `ont-extract` in place of
 steps 1 and 2. They write the same counts table, so steps 3 to 5 are unchanged. See
 [Nanopore (long reads)](#nanopore-long-reads).
+
+If you have no enrichment library at all, pass `--bam outs/possorted_genome_bam.bam` to steps 1
+and 2 in place of `--fastq-dir`: the transgene reads are sitting unplaced in the gene-expression
+BAM. See [Gene-expression BAM](#gene-expression-bam-no-enrichment-library) for what that readout
+is worth.
 
 ### How extraction finds the three barcodes
 
@@ -658,19 +666,93 @@ matching the chemistry; if unsure, run `ont-extract` against a candidate and loo
 is available, but it needs several reads per cell to have anything to correct against, and
 `ont-extract` warns when the singleton fraction is too high for it to work.
 
+## Gene-expression BAM (no enrichment library)
+
+The third input is the gene-expression BAM you already have. A transgene is in no reference
+genome, so `cellranger count` cannot place its reads: they end up unplaced at the end of
+`possorted_genome_bam.bam`, still carrying the cell barcode and UMI that Cell Ranger corrected
+against its own whitelist. `samtools view <bam> '*'` streams exactly those reads from the index,
+which makes the unplaced section a barcode readout that costs no sequencing and no library.
+
+```bash
+scorer scan    --bam outs/possorted_genome_bam.bam
+scorer extract --bam outs/possorted_genome_bam.bam --construct sCORE \
+    --cell-whitelist 3M-february-2018_TRU.txt.gz --out results/from_gex
+scorer assign --counts results/from_gex.cb_clone_umi.tsv --out results/from_gex
+```
+
+It needs `samtools` on the PATH and the `.bai` beside the BAM; nothing else in scorer does.
+`assign`, `attach` and `report` are unchanged, because the counts table is the same table.
+
+Three things to know before trusting it.
+
+- **The BAM must be from `cellranger count`.** A sample-multiplexed `cellranger multi` run keeps
+  these reads in `unassigned_alignments.bam` instead, so point `--bam` at that file. If no record
+  carries both `CB` and `UB`, extraction stops and says so rather than writing an empty table;
+  an unreadable or unindexed BAM is reported as that, not as the wrong input.
+- **Only the unplaced section is read by default.** A barcode read that happens to align
+  somewhere is missed. On the library this was built for, 10 of 182,257 anchor-bearing reads were
+  mapped, 0.005%, so the default loses nothing worth the pass; `--bam-all-reads` scans every
+  alignment for the cases where it does, at the cost of reading the whole BAM.
+- **Lengths come from the tags, not from the flags.** Cell Ranger writes `CB` and `UB` at the
+  lengths of the chemistry it detected, and `--cb-len`/`--umi-len` are ignored here. A UMI cut
+  short would merge distinct molecules; one padded out would split one molecule across rows.
+
+### What it is worth, and what it is not
+
+Scored against a dial-out enrichment library on the same cells, the BAM readout called 439 of
+the tumour cells the enrichment called 1,418, with no false positive in 1,064 clean mouse cells.
+It is right about the cells it does call and wrong about how many there are. The two readouts
+co-called 402 cells and agreed on the clone for 401 of them; clone sizes correlated at Spearman
+0.66 and clone-by-cluster composition at cosine 0.992 with the same top cluster, so the picture
+of which clones sit where is the same picture.
+
+What it misses is most of the library. 1,016 of the enrichment's 1,418 cells went uncalled, and
+102 of the 194 clones the enrichment saw were not seen at all; 9 clones reached 5 cells against
+14. So the BAM recovers a 31% sample of the cells, biased toward the abundant clones, and the
+rare clones are exactly what it drops.
+
+The gap is molecules, not calling. Call rate per UMI matched the enrichment at every depth; the
+median called cell carried 4 barcode UMIs from the BAM against 17 from the enrichment, and the
+barcode reads were 137,157 of 483,552,088, 0.028% of the run.
+
+So `extract --bam` is a free cross-check on an enrichment you already have, and a free first
+look at a library you have not enriched yet, but it is not a replacement for enrichment: a third
+of the cells and half the clones is not the same experiment. Where it is decisive is in telling
+you which of the two to spend on, which is why extraction reports the library's saturation:
+
+```
+barcode library: 1.86 reads per molecule, 75% of molecules seen, 1.33x left in it at infinite depth
+```
+
+That is what sequencing the *same* library deeper could add, solved from reads per observed
+molecule under a Poisson model (it appears as `saturation` in `*.extract_qc.json`, and near one
+read per molecule it reports the library as unbounded rather than guessing). It points the
+opposite way to intuition often enough to be worth printing: the free BAM readout above was the
+exhausted one, while the enrichment library it was being compared against sat at 1.19 reads per
+molecule, 31% seen, with 3.3x still in it. Sequencing the BAM deeper was never going to close
+the gap; sequencing the enrichment deeper would.
+
+Read the headroom as a floor. The fit assumes one read rate for every molecule, and a
+PCR-amplified library is more uneven than that, which biases the detected fraction up and the
+headroom down; the figure reported therefore understates what is left, never overstates it. A
+low headroom is evidence that deeper sequencing is wasted, while a high one is a lower bound.
+`dispersion_caveat` in the JSON says the same. With `--max-reads` the estimate describes the
+subsample, not the library, and is flagged `subsample`.
+
 ## Going deeper
 
 [INTERNALS.md](INTERNALS.md) covers the parts that are easy to get wrong and what they were
 measured at: the error-correction rules, the validation suite and its numbers, how the cell
 barcode index works and why it is exact, the entropy guard against false-positive barcodes,
-clone-barcode collapsing, designing the enrichment PCR, read orientation, and the
-clone-informed correction pass. None of it is needed to run the tool.
+clone-barcode collapsing, designing the enrichment PCR, read orientation, what the
+gene-expression BAM readout is and is not worth, and the clone-informed correction pass. None of it is needed to run the tool.
 
 ## Files
 
 | | |
 |---|---|
-| `scorer/cli.py` | all nine subcommands: `scan`, `extract`, `assign`, `report`, `spatial`, `attach`, `app`, `ont-scan`, `ont-extract` |
+| `scorer/cli.py` | all nine subcommands: `scan`, `extract`, `assign`, `report`, `spatial`, `attach`, `app`, `ont-scan`, `ont-extract`. `scan` and `extract` take either a FASTQ pair or a Cell Ranger BAM |
 | `scorer/ont.py` | long-read parsing: seeded indel-tolerant anchors, edit-distance barcode correction |
 | `scorer/ambient.py` | the beta-binomial ambient model behind `assign --method ambient` |
 | `scorer/spatial.py` | Visium spot mapping and its three statistical tests |

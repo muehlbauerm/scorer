@@ -610,6 +610,197 @@ def _check_calling_methods(tmp):
     assert qd["method"] == "dominance", (qd["method"], err2[-800:])
 
 
+
+def _check_bam_round_trip(tmp):
+    """A Cell Ranger BAM must give the same table as the FASTQ pair it was built from.
+
+    The simulator writes a FASTQ pair; this packs the same reads into an unmapped, coordinate-
+    sorted, indexed BAM with CB and UB tags, the shape `cellranger count` leaves transgene reads
+    in. Extracting from both must agree row for row. Without this check the BAM reader could
+    drift from the FASTQ reader -- an off-by-one in the UMI, say -- and nothing would notice,
+    because the two paths share no code below the record source.
+
+    Also covers the two failure modes a user actually hits: a BAM whose reads carry no CB/UB, and
+    a read missing one of the two tags.
+    """
+    import gzip
+    import shutil
+    tmp = pathlib.Path(tmp)
+    if shutil.which("samtools") is None:
+        return "skipped: samtools not on PATH"
+    out = tmp / "sim"
+    r = _run("simulate.py", "--construct", "sCORE", "--out", str(out),
+             "--cells", "200", "--clones", "8", "--umis-per-cell", "20")
+    assert r.returncode == 0, r.stderr[-2000:]
+
+    def reads(path):
+        with gzip.open(path, "rt") as fh:
+            while True:
+                name = fh.readline()
+                if not name:
+                    return
+                seq = fh.readline().strip()
+                fh.readline(); fh.readline()
+                yield name[1:].split()[0], seq
+
+    pairs = list(zip(reads(out / "sim_S1_L001_R1_001.fastq.gz"),
+                     reads(out / "sim_S1_L001_R2_001.fastq.gz")))
+    assert pairs, "simulate.py wrote no reads"
+
+    sam = tmp / "in.sam"
+    with open(sam, "w", encoding="utf-8") as fh:
+        # one real contig, so the BAM looks like a genome alignment with an unplaced tail
+        fh.write("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n")
+        for i, ((n1, s1), (_, s2)) in enumerate(pairs):
+            cb, umi = s1[:16], s1[16:28]
+            # flag 4 = unmapped, RNAME * : exactly where a transgene read ends up
+            fh.write(f"{n1}\t4\t*\t0\t0\t*\t*\t0\t0\t{s2}\t{'I' * len(s2)}"
+                     f"\tCB:Z:{cb}-1\tUB:Z:{umi}\tNH:i:0\n")
+            if i == 1:
+                # A barcode read that happens to ALIGN. It is not in the unplaced section, so the
+                # default pass must miss it and --bam-all-reads must find it. Without a record
+                # like this the two passes read the same set and the comparison is a tautology.
+                fh.write(f"mapped_bc\t0\tchr1\t100\t60\t{len(s2)}M\t*\t0\t0\t{s2}"
+                         f"\t{'I' * len(s2)}\tCB:Z:{cb}-1\tUB:Z:AAACCCGGGTTT\n")
+                # ...and a SECONDARY alignment of that same read (0x100). -F 0x900 must drop it on
+                # both passes, or one read is counted twice and its UMI support is inflated.
+                fh.write(f"mapped_bc\t256\tchr1\t500\t0\t{len(s2)}M\t*\t0\t0\t{s2}"
+                         f"\t{'I' * len(s2)}\tCB:Z:{cb}-1\tUB:Z:AAACCCGGGTTT\n")
+                # a secondary copy of an UNPLACED read, which a region query also returns
+                fh.write(f"{n1}_sec\t260\t*\t0\t0\t*\t*\t0\t0\t{s2}\t{'I' * len(s2)}"
+                         f"\tCB:Z:{cb}-1\tUB:Z:{umi}\n")
+            if i == 0:
+                # two reads Cell Ranger declined to correct: the raw CR/UR survive, the
+                # corrected tag the reader requires does not. Both must be counted, not dropped
+                # silently, and they are counted separately because they mean different things
+                fh.write(f"no_umi\t4\t*\t0\t0\t*\t*\t0\t0\t{s2}\t{'I' * len(s2)}"
+                         f"\tCB:Z:{cb}-1\tUR:Z:{umi}\n")
+                fh.write(f"no_cb\t4\t*\t0\t0\t*\t*\t0\t0\t{s2}\t{'I' * len(s2)}"
+                         f"\tCR:Z:{cb}\tUB:Z:{umi}\n")
+    bam = tmp / "in.bam"
+    assert subprocess.run(["samtools", "sort", "-o", str(bam), str(sam)],
+                          capture_output=True).returncode == 0, "samtools sort failed"
+    assert subprocess.run(["samtools", "index", str(bam)],
+                          capture_output=True).returncode == 0, "samtools index failed"
+
+    def cli(*args):
+        return subprocess.run([sys.executable, "-m", "scorer.cli", *args],
+                              capture_output=True, text=True, cwd=ROOT)
+
+    wl = str(out / "barcodes.tsv")
+    a = cli("extract", "--fastq-dir", str(out), "--construct", "sCORE",
+            "--cell-whitelist", wl, "--out", str(tmp / "fq"))
+    assert a.returncode == 0, a.stderr[-2000:]
+    b = cli("extract", "--bam", str(bam), "--construct", "sCORE",
+            "--cell-whitelist", wl, "--out", str(tmp / "bam"))
+    assert b.returncode == 0, b.stderr[-2000:]
+
+    t_fq = (tmp / "fq.cb_clone_umi.tsv").read_text()
+    t_bam = (tmp / "bam.cb_clone_umi.tsv").read_text()
+    assert t_bam.count("\n") > 1, "BAM extraction recovered nothing"
+    assert t_bam == t_fq, ("BAM and FASTQ extraction disagree\n"
+                           f"  fastq rows {t_fq.count(chr(10)) - 1}, "
+                           f"bam rows {t_bam.count(chr(10)) - 1}")
+
+    qc = json.loads((tmp / "bam.extract_qc.json").read_text())
+    assert qc["bam"] == str(bam) and qc["r1"] is None, "QC does not record the BAM as the input"
+    assert qc["params"]["umi_len"] == 12, "UMI length not taken from the UB tag"
+    assert qc["failures"].get("bam_no_corrected_umi") == 1, \
+        "the read with CB but no corrected UMI was not counted as a failure"
+    assert qc["failures"].get("bam_no_corrected_cell_barcode") == 1, \
+        "the read with UB but no corrected cell barcode was not counted as a failure"
+    assert qc["usable_pairs"] + sum(qc["failures"].values()) == qc["read_pairs"], \
+        "failure counts no longer sum to the reads read"
+    # the simulator gives about one read per molecule, which is the degenerate case: a library
+    # sampled that thinly carries no information about what it still holds, and saying so beats
+    # printing a confident number
+    sat = qc["saturation"]
+    assert sat and sat["reads_per_observed_umi"] >= 1, f"implausible saturation {sat}"
+    if sat["detected_fraction"] is not None:
+        assert 0 < sat["detected_fraction"] <= 1, f"implausible saturation {sat}"
+        assert sat["headroom_x"] >= 1, f"headroom below 1 is impossible: {sat}"
+    else:
+        assert "deeper" in sat["note"], "the degenerate case must say what to do about it"
+    from scorer.cli import saturation as _sat
+    deep = _sat(1_000_000, 100_000)      # 10 reads per molecule: all but e^-10 of it seen
+    assert deep["lambda_reads_per_molecule"] > 9.9 and deep["headroom_x"] < 1.01, deep
+    assert _sat(10, 0) is None and _sat(5, 9) is None, "saturation must refuse impossible input"
+
+    # The fixture holds one barcode read that aligns to chr1, so the two passes must NOT agree:
+    # the default one reads the unplaced section only, --bam-all-reads reads every alignment.
+    # This is what makes the comparison a test rather than a tautology.
+    qc_bam = json.loads((tmp / "bam.extract_qc.json").read_text())
+    d = cli("extract", "--bam", str(bam), "--bam-all-reads", "--construct", "sCORE",
+            "--cell-whitelist", wl, "--out", str(tmp / "all"))
+    assert d.returncode == 0, d.stderr[-2000:]
+    qc_all = json.loads((tmp / "all.extract_qc.json").read_text())
+    assert qc_all["usable_pairs"] == qc_bam["usable_pairs"] + 1, (
+        "--bam-all-reads must pick up the one barcode read that aligns and the default pass must "
+        f"not: got {qc_all['usable_pairs']} vs {qc_bam['usable_pairs']}")
+    assert qc_all["params"]["bam_all_reads"] is True and qc_bam["params"]["bam_all_reads"] is False
+
+    # -F 0x900 on BOTH passes: the fixture carries a secondary alignment of the mapped read and a
+    # secondary copy of an unplaced read. Counting either twice inflates reads and UMI support.
+    sec = subprocess.run(["samtools", "view", "-c", "-f", "0x100", str(bam)],
+                         capture_output=True, text=True)
+    assert int(sec.stdout.strip()) == 2, "fixture lost its secondary alignments"
+    assert qc_bam["read_pairs"] == len(pairs) + 2, (
+        "the default pass must see the unplaced reads plus the two untagged ones, and neither "
+        f"secondary copy: got {qc_bam['read_pairs']} for {len(pairs)} reads")
+
+    # An un-indexed BAM must be diagnosed as such. It used to be reported as "not Cell Ranger
+    # output ... keeps them in unassigned_alignments.bam", sending the user to re-run cellranger
+    # over a one-command fix, because the length probe discarded samtools' exit status.
+    noidx = tmp / "noidx.bam"
+    noidx.write_bytes(bam.read_bytes())
+    e = cli("extract", "--bam", str(noidx), "--construct", "sCORE", "--out", str(tmp / "ni"))
+    assert e.returncode != 0, "an un-indexed BAM was accepted"
+    msg = e.stdout + e.stderr
+    assert "samtools index" in msg, f"the missing index is not named:\n{msg[-800:]}"
+    assert "not Cell Ranger output" not in msg, \
+        f"a missing index is still misreported as the wrong input:\n{msg[-800:]}"
+    # ...and --bam-all-reads reads the same file without an index
+    f_ = cli("extract", "--bam", str(noidx), "--bam-all-reads", "--construct", "sCORE",
+             "--cell-whitelist", wl, "--out", str(tmp / "nia"))
+    assert f_.returncode == 0, f"--bam-all-reads needs no index:\n{f_.stderr[-800:]}"
+
+    # A BAM whose unplaced section OPENS with untagged reads must still be read. The length probe
+    # used to sample a fixed 2,000-record prefix and reject the file if that prefix held no tags.
+    head = tmp / "head.sam"
+    with open(head, "w", encoding="utf-8") as fh:
+        fh.write("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n")
+        s2 = pairs[0][1][1]
+        for i in range(2500):                       # untagged, and more than the old prefix
+            fh.write(f"pad{i}\t4\t*\t0\t0\t*\t*\t0\t0\t{s2}\t{'I' * len(s2)}"
+                     f"\tCR:Z:{'A' * 16}\tUR:Z:{'C' * 12}\n")
+        with open(sam, encoding="utf-8") as src:
+            for line in src:
+                if not line.startswith("@"):
+                    fh.write(line)
+    padded = tmp / "head.bam"
+    subprocess.run(["samtools", "sort", "-o", str(padded), str(head)], capture_output=True)
+    subprocess.run(["samtools", "index", str(padded)], capture_output=True)
+    g = cli("extract", "--bam", str(padded), "--construct", "sCORE",
+            "--cell-whitelist", wl, "--out", str(tmp / "pad"))
+    assert g.returncode == 0, ("a BAM whose unplaced section starts untagged was rejected:\n"
+                               + (g.stdout + g.stderr)[-900:])
+    qc_pad = json.loads((tmp / "pad.extract_qc.json").read_text())
+    assert qc_pad["usable_pairs"] == qc_bam["usable_pairs"], \
+        f"padding changed the usable reads: {qc_pad['usable_pairs']} vs {qc_bam['usable_pairs']}"
+    assert qc_pad["params"]["umi_len"] == 12, "UMI length lost when the head is untagged"
+
+    # a BAM with no CB/UB at all must say so, not return an empty table
+    plain = tmp / "plain.bam"
+    subprocess.run(["samtools", "view", "-b", "-o", str(plain), "-x", "CB", "-x", "UB", str(bam)],
+                   capture_output=True)
+    subprocess.run(["samtools", "index", str(plain)], capture_output=True)
+    c = cli("extract", "--bam", str(plain), "--construct", "sCORE", "--out", str(tmp / "p"))
+    assert c.returncode != 0, "a BAM without CB/UB was accepted"
+    assert "unassigned_alignments" in (c.stdout + c.stderr), \
+        "the no-tags error does not point at the `multi` case"
+    return None
+
+
 def collections_counter(it):
     import collections
     return dict(collections.Counter(it))
@@ -660,6 +851,11 @@ try:                                    # pytest collects these; plain python sk
 
     def test_calling_methods(tmp_path):
         _check_calling_methods(tmp_path)
+
+    def test_bam_round_trip(tmp_path):
+        skipped = _check_bam_round_trip(tmp_path)
+        if skipped:
+            pytest.skip(skipped)
 except ImportError:                     # pragma: no cover - only when pytest is absent
     pass
 
@@ -732,5 +928,12 @@ if __name__ == "__main__":
             _check_calling_methods(d); print("PASS  majority, dominance and auto calling")
         except AssertionError as e:
             fails.append("calling_methods"); print(f"FAIL  calling methods\n{e}")
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            skipped = _check_bam_round_trip(d)
+            print(f"SKIP  Cell Ranger BAM round-trip ({skipped})" if skipped
+                  else "PASS  Cell Ranger BAM gives the same table as the FASTQ pair")
+        except AssertionError as e:
+            fails.append("bam_round_trip"); print(f"FAIL  BAM round-trip\n{e}")
     print(("FAILED: " + ", ".join(fails)) if fails else "\nALL TESTS PASSED")
     sys.exit(1 if fails else 0)

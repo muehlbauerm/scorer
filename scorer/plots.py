@@ -233,17 +233,45 @@ def recovery_funnel(scan_json=None, construct=None, extract_qc=None, colors=None
 
     if extract_qc is not None:
         total = extract_qc.get("reads") or extract_qc.get("read_pairs")
-        both = (extract_qc.get("reads_with_both_barcodes")
-                or extract_qc.get("usable_pairs"))
-        stages = [("reads", total), ("both barcodes read", both)]
-        uncorr = extract_qc.get("failures", {}).get("cell_bc_uncorrectable", 0)
-        unmatched = extract_qc.get("failures", {}).get("clone_bc_unmatched", 0)
-        stages.append(("cell barcode resolved", both - uncorr - unmatched))
+        f = extract_qc.get("failures", {})
+        if "reads_with_both_barcodes" in extract_qc:
+            # ont-extract counts that stage BEFORE cell barcode correction, so the two
+            # correction losses still have to come off it
+            both = extract_qc["reads_with_both_barcodes"]
+            stages = [("reads", total), ("both barcodes read", both),
+                      ("cell barcode resolved",
+                       both - f.get("cell_bc_uncorrectable", 0)
+                       - f.get("clone_bc_unmatched", 0))]
+        else:
+            # extract counts usable_pairs AFTER the clone barcode resolved, the cell barcode
+            # matched the whitelist and the UMI was clean, so the stages have to be built back up
+            # from the failures instead. Subtracting those losses from it again drew a last bar
+            # well below the truth, and the key it looked for (cell_bc_uncorrectable) is not one
+            # this path writes -- the whitelist loss is cell_bc_not_in_whitelist -- so the step
+            # the bar was labelled for always read as zero.
+            usable = extract_qc.get("usable_pairs", 0)
+            bad_umi = f.get("n_in_umi", 0)
+            no_wl = f.get("cell_bc_not_in_whitelist", 0)
+            stages = [("reads", total),
+                      ("clone barcode read", usable + bad_umi + no_wl),
+                      ("cell barcode resolved", usable + bad_umi),
+                      ("clean UMI", usable)]
     else:
         st = scan_json["constructs"][construct]
         stages = [("reads", scanned),
                   ("clone barcode", st["clone_barcode_reads"]),
                   ("+ cell barcode", st["with_cell_barcode"])]
+
+    # A stage that loses nothing is not a step: a library whose cell barcodes all matched the
+    # whitelist drew three bars of identical length, which reads as a broken figure rather than
+    # as a clean run. Runs of equal values collapse to the last stage they all passed.
+    collapsed = []
+    for label, val in stages:
+        if collapsed and collapsed[-1][1] == val:
+            collapsed[-1] = (label, val)
+        else:
+            collapsed.append((label, val))
+    stages = collapsed
 
     labels = [s[0] for s in stages]
     vals = [s[1] for s in stages]

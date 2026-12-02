@@ -27,6 +27,7 @@ import collections
 import gzip
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -216,7 +217,7 @@ _EMPTY_CAUSES = {
 }
 
 
-def finish_extract(out_prefix, long_path, qc, rows, usable_fraction, failures):
+def finish_extract(out_prefix, long_path, qc, rows, usable_fraction, failures, bam=None):
     """Print the QC, and refuse to call an empty extraction a success.
 
     Zero usable reads used to write a header-only table, print "Next: scorer assign" and exit 0.
@@ -234,7 +235,9 @@ def finish_extract(out_prefix, long_path, qc, rows, usable_fraction, failures):
         if top:
             why = _EMPTY_CAUSES.get(top, "see the failure counts above")
             print(f"  Most reads failed at: {top} -- {why}.")
-        print("  Check with `scorer scan` (Illumina) or `scorer ont-scan` (Nanopore), which report "
+        how = (f"`scorer scan --bam {bam}`" if bam else
+               "`scorer scan` (Illumina) or `scorer ont-scan` (Nanopore)")
+        print(f"  Check with {how}, which reports "
               "what fraction of reads carry each anchor, before re-running extract.")
         print(f"  No counts file was written. The QC above is in {out_prefix}.extract_qc.json")
         return 1
@@ -246,6 +249,281 @@ def finish_extract(out_prefix, long_path, qc, rows, usable_fraction, failures):
               "check --construct and the scan output before trusting the result.")
     print(f"\nNext:  scorer assign --counts {long_path} --out {out_prefix}")
     return 0
+
+
+BAM_UNPLACED = "*"          # samtools' name for the unplaced section at the end of a BAM
+
+
+def require_samtools():
+    """Fail with the install line, not a traceback, when --bam has no samtools to run.
+
+    This has to be checked before the first Popen rather than caught around it: the readers are
+    generators, so a FileNotFoundError raised inside one surfaces at the first `next()`, far from
+    the call that could have explained it.
+    """
+    if shutil.which("samtools") is None:
+        raise SystemExit(
+            "--bam needs samtools on the PATH (conda install -c bioconda samtools, or "
+            "brew install samtools). Nothing else in scorer requires it.")
+
+
+def _bam_view(bam_path, all_reads, threads=1):
+    """The samtools argv for one pass over a BAM's barcode reads.
+
+    -F 0x900 on BOTH passes, not only the whole-file one: a region query returns every record at
+    a position, secondary and supplementary alignments included, so a multi-mapped read in the
+    unplaced section would otherwise be counted once per alignment.
+    """
+    view = ["view", "-@", str(max(1, threads - 1)), "-F", "0x900", bam_path]
+    return view if all_reads else view + [BAM_UNPLACED]
+
+
+def _bam_failed(bam_path, rc, err, all_reads):
+    """The SystemExit for a samtools pass that did not succeed, with the cause named.
+
+    The index case is worth separating because it is the common one and the fix is one command.
+    Everything else is reported verbatim: a wrong guess here used to send users to re-run
+    cellranger when all they needed was `samtools index`.
+    """
+    hint = ""
+    low = err.lower()
+    if not all_reads and ("index" in low or "specify region" in low or "random alignment" in low):
+        hint = (f"\n  Reading only the unplaced section needs the BAM index; expected "
+                f"{bam_path}.bai or {bam_path[:-4] + '.bai' if bam_path.endswith('.bam') else '<bam>.bai'}"
+                f".\n  Run `samtools index {bam_path}`, or pass --bam-all-reads to stream the "
+                "whole file instead.")
+    return SystemExit(f"samtools view failed on {bam_path} (exit {rc}): "
+                      f"{err or '(no message)'}{hint}")
+
+
+def bam_unplaced_count(bam_path):
+    """Reads in the unplaced section, from the index. Exact, and free: no pass over the file."""
+    r = subprocess.run(["samtools", "idxstats", bam_path], capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    for line in r.stdout.splitlines():
+        f = line.split("\t")
+        if f and f[0] == BAM_UNPLACED and len(f) >= 4:
+            return int(f[3])
+    return None
+
+
+def bam_records(bam_path, limit=None, all_reads=False, threads=4, fail=None):
+    """Yield (name, cb+umi, seq) for a Cell Ranger BAM, so extract reads it like a FASTQ pair.
+
+    A transgene is in no reference genome, so `cellranger count` cannot place its reads: they end
+    up UNPLACED at the end of possorted_genome_bam.bam, still carrying the cell barcode (CB) and
+    UMI (UB) that Cell Ranger has already corrected against its own whitelist and base qualities.
+    `samtools view <bam> '*'` streams exactly those reads from the index, which makes the unplaced
+    section the barcode library -- no realignment, no extra sequencing, no second library.
+
+    Reads lacking either corrected tag are dropped and counted. CR/UR hold the raw barcode and
+    Cell Ranger declines to correct some of them; a read it would not trust is not one to keep.
+
+    Two limits worth knowing. A read that happens to align somewhere is not in the unplaced
+    section, so --bam-all-reads scans every alignment instead; on the PDX library this moved 10
+    reads out of 182,257 carrying the anchor (0.005%), so the default is almost always right. And
+    in a sample-multiplexed `cellranger multi` run the reads are in unassigned_alignments.bam, not
+    in possorted_genome_bam.bam, so point --bam at that file.
+    """
+    if fail is None:
+        fail = collections.Counter()
+    require_samtools()
+    p = subprocess.Popen(["samtools", *_bam_view(bam_path, all_reads, threads)],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, bufsize=1 << 20)
+    # samtools' stderr has to be drained WHILE stdout is being read. htslib emits a warning per
+    # malformed record, and on a pipe nobody is reading, the child blocks in write() once 64 KiB
+    # have accumulated -- it then stops producing stdout and both sides wait on each other, with
+    # no timeout. A thread reading it to a list costs nothing and cannot deadlock.
+    errbuf = []
+    draino = threading.Thread(target=lambda: errbuf.append(p.stderr.read()), daemon=True)
+    draino.start()
+    n = seen = 0
+    stopped_early = False
+    try:
+        for line in p.stdout:
+            if line.startswith("@"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            if len(f) < 11:
+                continue
+            # the limit counts records READ, as it counts pairs read on the FASTQ path. Counting
+            # only the records that survive the tag check would let read_pairs overshoot the cap
+            # by however many untagged reads were skipped.
+            seen += 1
+            cb = ub = None
+            for tag in f[11:]:
+                if tag.startswith("CB:Z:"):
+                    cb = tag[5:]
+                elif tag.startswith("UB:Z:"):
+                    ub = tag[5:]
+                if cb and ub:
+                    break
+            if cb is None or ub is None:
+                fail["bam_no_corrected_cell_barcode" if cb is None
+                     else "bam_no_corrected_umi"] += 1
+                if limit and seen >= limit:
+                    stopped_early = True
+                    break
+                continue
+            n += 1
+            # Cell Ranger suffixes the GEM well ("-1"); the whitelist carries bare barcodes
+            yield f"r{n}", cb.split("-")[0] + ub, f[9].upper()
+            if limit and seen >= limit:
+                stopped_early = True
+                break
+    except GeneratorExit:
+        # the consumer stopped iterating; killing the child is the only way to end its write
+        stopped_early = True
+        p.kill()
+        raise
+    finally:
+        if stopped_early:
+            p.kill()
+        if p.stdout:
+            p.stdout.close()
+        draino.join(timeout=5)
+        err = (errbuf[0] or "").strip() if errbuf else ""
+        if p.stderr:
+            p.stderr.close()
+        rc = p.wait()
+        # a stream we stopped ourselves ends in SIGPIPE or SIGKILL; that is us, not a failure
+        if rc != 0 and not stopped_early:
+            raise _bam_failed(bam_path, rc, err, all_reads)
+
+
+def bam_tag_lengths(bam_path, all_reads=False, sample=2000, scan_cap=5_000_000):
+    """Cell barcode and UMI lengths, read off the tags rather than assumed.
+
+    10x chemistries differ in UMI length (10 nt on 3' v2, 12 on v3 and 5'), and Cell Ranger
+    writes whichever it detected. Guessing here is not a rounding error: a UMI cut short merges
+    distinct molecules, and one padded out splits one molecule across several rows.
+
+    It keeps reading until `sample` tagged records have been seen rather than sampling a fixed
+    prefix: the head of an unplaced section can be untagged for a long stretch, and a prefix rule
+    rejected libraries that were full of tagged reads a few thousand records further in.
+    `scan_cap` bounds the search so a genuinely untagged file still ends in an error.
+    """
+    require_samtools()
+    cb = collections.Counter()
+    ub = collections.Counter()
+    # bam_records concatenates the two tags, so read them here rather than through it
+    pr = subprocess.Popen(["samtools", *_bam_view(bam_path, all_reads)],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, bufsize=1 << 20)
+    errbuf = []
+    draino = threading.Thread(target=lambda: errbuf.append(pr.stderr.read()), daemon=True)
+    draino.start()
+    seen = both = 0
+    try:
+        for line in pr.stdout:
+            if line.startswith("@"):
+                continue
+            seen += 1
+            c = u = None
+            for tag in line.rstrip("\n").split("\t")[11:]:
+                if tag.startswith("CB:Z:"):
+                    c = len(tag[5:].split("-")[0])
+                elif tag.startswith("UB:Z:"):
+                    u = len(tag[5:])
+            if c is not None and u is not None:
+                cb[c] += 1
+                ub[u] += 1
+                both += 1
+                if both >= sample:
+                    break
+            if seen >= scan_cap:
+                break
+    finally:
+        pr.kill()                      # we always stop this pass early; do not wait on the child
+        if pr.stdout:
+            pr.stdout.close()
+        draino.join(timeout=5)
+        err = (errbuf[0] or "").strip() if errbuf else ""
+        if pr.stderr:
+            pr.stderr.close()
+        rc = pr.wait()
+    if not both:
+        # distinguish "samtools could not read it" from "it holds no tagged reads". Reporting the
+        # second for the first used to send users to re-run cellranger over `samtools index`.
+        if rc not in (0, -9, -13) or err:
+            raise _bam_failed(bam_path, rc, err, all_reads)
+        where = "the file" if all_reads else "its unplaced section"
+        extra = "" if all_reads else (" If the barcode reads align somewhere in this library, "
+                                      "pass --bam-all-reads to scan every alignment.")
+        raise SystemExit(
+            f"{bam_path}: no record in {where} carries both CB and UB "
+            f"(looked at {seen:,}). Either this is not Cell Ranger output, or the transgene "
+            f"reads are elsewhere: a `cellranger multi` run keeps them in "
+            f"unassigned_alignments.bam.{extra}")
+    return cb.most_common(1)[0][0], ub.most_common(1)[0][0]
+
+
+def saturation(total_reads, total_umis, subsample=False):
+    """What a barcode library has left, from its reads per observed molecule.
+
+    If reads per molecule are Poisson(lambda), a molecule is seen with probability 1 - exp(-lambda)
+    and the mean reads per OBSERVED molecule is lambda / (1 - exp(-lambda)). Solving that for
+    lambda gives the share of molecules already seen, and so how much sequencing the SAME library
+    deeper could add. It is the number that decides deeper-vs-enrich, and it points the opposite
+    way to intuition often enough to be worth printing: a gene-expression BAM read for barcodes
+    sat at 1.86 reads per molecule, 75% seen and only 1.33x left, while the dial-out library it
+    was being compared against sat at 1.19, 31% seen and 3.3x left. The free readout was the
+    exhausted one.
+
+    Read the headroom as a FLOOR, not a ceiling. The single-lambda fit assumes every molecule is
+    sequenced at the same rate, and a PCR-amplified library is overdispersed. Because
+    lambda/(1-exp(-lambda)) is convex, uneven coverage pushes reads per observed molecule up, so
+    the fit returns too large a lambda and too high a detected fraction: on a Gamma(0.5) mixture
+    with the same mean, a library 49% detected (2.05x left) reports as 93% detected (1.07x left).
+    The error runs one way, toward calling a library more exhausted than it is, which is the safe
+    direction for a decision to sequence deeper but means a low headroom here is evidence and a
+    high one is a lower bound. `dispersion_caveat` in the output says so.
+
+    Returns None when there is nothing to solve. Near 1 read per molecule the fit is degenerate
+    (every molecule seen once is consistent with any number unseen), so that is reported as
+    unbounded rather than as a large number.
+    """
+    if total_umis <= 0 or total_reads < total_umis:
+        return None
+    m = total_reads / total_umis
+    out = {"reads_per_observed_umi": round(m, 3)}
+    if subsample:
+        out["subsample"] = True
+        out["subsample_note"] = ("computed on the reads --max-reads allowed through, not on the "
+                                 "library: reads per molecule fall toward 1 as depth falls, so "
+                                 "this overstates what is left. Re-run without --max-reads.")
+    if m < 1.02:
+        out.update(detected_fraction=None, headroom_x=None,
+                   note="about one read per molecule: the library is barely sampled and what it "
+                        "still holds cannot be estimated from this. Sequence it deeper.")
+        return out
+    # bisect lambda/(1-exp(-lambda)) = m. The function is increasing and approaches lambda from
+    # above, so lambda < m always: m itself is a valid upper bracket at any depth. A fixed cap
+    # here used to clamp lambda silently on a deeply sequenced library.
+    lo, hi = 1e-9, max(2.0, m)
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        if mid > 700:                                  # exp(-mid) is 0 to machine precision
+            hi = mid
+            continue
+        if mid / (1 - math.exp(-mid)) < m:
+            lo = mid
+        else:
+            hi = mid
+    lam = (lo + hi) / 2
+    p1 = 1 - math.exp(-lam) if lam < 700 else 1.0
+    out.update(lambda_reads_per_molecule=round(lam, 4),
+               detected_fraction=round(p1, 4),
+               umis_at_infinite_depth=int(round(total_umis / p1)),
+               headroom_x=round(1 / p1, 2),
+               dispersion_caveat="a Poisson fit, so this is a FLOOR on what is left: uneven "
+                                 "per-molecule coverage biases the detected fraction up and the "
+                                 "headroom down",
+               note="what sequencing THIS library deeper could add; a cell still needs enough "
+                    "molecules to be called, so the gain in called cells is smaller")
+    return out
 
 
 def fastq_pairs(r1_path, r2_path, limit=None, track=None):
@@ -555,9 +833,19 @@ def correct_cb(cb, whitelist, cache):
 # --------------------------------------------------------------------------
 
 def cmd_scan(args):
-    r1_path, r2_path = find_fastqs(args.fastq_dir, args.r1, args.r2)
+    bam_path = getattr(args, "bam", None)
+    r1_path = r2_path = None
+    if bam_path:
+        if args.r1 or args.r2:
+            raise SystemExit("--bam reads one file; pass either --bam or --r1/--r2, not both.")
+        if not os.path.exists(bam_path):
+            raise SystemExit(f"--bam: no such file {bam_path}")
+        log(f"BAM: {bam_path}\nsampling {args.n:,} reads from "
+            + ("every alignment" if args.bam_all_reads else "the unplaced section") + "\n")
+    else:
+        r1_path, r2_path = find_fastqs(args.fastq_dir, args.r1, args.r2)
+        log(f"R1: {r1_path}\nR2: {r2_path}\nsampling {args.n:,} read pairs\n")
     constructs = load_constructs(args.constructs)
-    log(f"R1: {r1_path}\nR2: {r2_path}\nsampling {args.n:,} read pairs\n")
 
     len1 = collections.Counter()
     len2 = collections.Counter()
@@ -569,7 +857,9 @@ def cmd_scan(args):
             bcs=collections.Counter(), tail_ok=0, tail_bad=0, reasons=collections.Counter())
 
     n = 0
-    for _, s1, s2 in fastq_pairs(r1_path, r2_path, limit=args.n):
+    source = (bam_records(bam_path, limit=args.n, all_reads=args.bam_all_reads) if bam_path
+              else fastq_pairs(r1_path, r2_path, limit=args.n))
+    for _, s1, s2 in source:
         n += 1
         len1[len(s1)] += 1
         len2[len(s2)] += 1
@@ -597,7 +887,7 @@ def cmd_scan(args):
     if n == 0:
         raise SystemExit("No reads found.")
 
-    print(f"read pairs sampled       {n:,}")
+    print(f"{'reads sampled' if bam_path else 'read pairs sampled':<24} {n:,}")
     print(f"R1 length (modal)        {len1.most_common(1)[0][0]} nt   {dict(len1.most_common(3))}")
     print(f"R2 length (modal)        {len2.most_common(1)[0][0]} nt   {dict(len2.most_common(3))}")
     r1len = len1.most_common(1)[0][0]
@@ -652,19 +942,26 @@ def cmd_scan(args):
 
     print("=" * 68)
     if not verdict:
-        print("VERDICT: no construct detected above "
-              f"{args.min_pct}% of reads. Either this is not a dial-out library, "
-              "R1/R2 are swapped, or the construct is not in constructs.json.")
+        why = ("Either this library carries no such transgene, the barcode reads align "
+               "somewhere (try --bam-all-reads), or the construct is not in constructs.json."
+               if bam_path else
+               "Either this is not a dial-out library, R1/R2 are swapped, or the construct is "
+               "not in constructs.json.")
+        print(f"VERDICT: no construct detected above {args.min_pct}% of reads. {why}")
     else:
+        unit = "reads" if bam_path else "read pairs"
         for name, pct in sorted(verdict, key=lambda x: -x[1]):
-            print(f"VERDICT: {name} detected in {pct:.2f}% of read pairs.")
-        print(f"\nNext:  scorer extract --fastq-dir {args.fastq_dir} "
+            print(f"VERDICT: {name} detected in {pct:.2f}% of {unit}.")
+        where = (f"--bam {bam_path}" if bam_path else f"--fastq-dir {args.fastq_dir}")
+        print(f"\nNext:  scorer extract {where} "
               f"--construct {verdict[0][0]} --out <prefix>")
 
     if args.json:
         report = {
-            "platform": "illumina",
-            "r1": r1_path, "r2": r2_path,
+            # read_pairs_scanned keeps its name on every path: the app and report read it, and
+            # a BAM record carries both ends of the molecule just as a pair does
+            "platform": "bam" if bam_path else "illumina",
+            "r1": r1_path, "r2": r2_path, "bam": bam_path,
             "read_pairs_scanned": n,
             "r1_length_bins": {str(k): v for k, v in sorted(len1.items())},
             "r2_length_bins": {str(k): v for k, v in sorted(len2.items())},
@@ -784,7 +1081,17 @@ def merge_clone_barcodes(counts, ratio, max_len=32):
 
 
 def cmd_extract(args):
-    r1_path, r2_path = find_fastqs(args.fastq_dir, args.r1, args.r2)
+    bam_path = getattr(args, "bam", None)
+    r1_path = r2_path = None
+    if bam_path:
+        if args.r1 or args.r2:
+            raise SystemExit("--bam reads one file; pass either --bam or --r1/--r2, not both.")
+        if not os.path.exists(bam_path):
+            raise SystemExit(f"--bam: no such file {bam_path}")
+    else:
+        if getattr(args, "bam_all_reads", False):
+            raise SystemExit("--bam-all-reads only means anything with --bam.")
+        r1_path, r2_path = find_fastqs(args.fastq_dir, args.r1, args.r2)
     constructs = load_constructs(args.constructs)
     if args.construct not in constructs:
         raise SystemExit(f"Unknown construct {args.construct!r}. "
@@ -800,9 +1107,26 @@ def cmd_extract(args):
             "(pass --cell-whitelist for real-cell filtering and error correction)")
 
     cb_len, umi_len = args.cb_len, args.umi_len
+    bam_total = None
+    if bam_path:
+        # The tags are the truth here. Cell Ranger writes CB and UB at the lengths of the
+        # chemistry it detected, so a --umi-len left at the v3 default would silently cut two
+        # bases off a v2 UMI and split one molecule into several.
+        cb_len, umi_len = bam_tag_lengths(bam_path, all_reads=args.bam_all_reads)
+        if (cb_len, umi_len) != (args.cb_len, args.umi_len):
+            log(f"BAM tags give a {cb_len} nt cell barcode and a {umi_len} nt UMI; using those "
+                f"rather than --cb-len {args.cb_len} --umi-len {args.umi_len}")
+        # with --max-reads the cap counts yielded reads while the section count counts records,
+        # so neither is a total for the other: report no total rather than one the bar overshoots
+        bam_total = (None if (args.bam_all_reads or args.max_reads)
+                     else bam_unplaced_count(bam_path))
+        where = "every alignment" if args.bam_all_reads else "the unplaced section"
+        log(f"BAM: reading {where} of {os.path.basename(bam_path)}"
+            + (f" ({bam_total:,} reads)" if bam_total else ""))
     counter = collections.defaultdict(collections.Counter)   # (cb, bc) -> UMI counts
     reads = collections.Counter()                            # (cb, bc) -> reads
     n = kept = 0
+    next_log = 2_000_000
     fail = collections.Counter()
     orient_n = collections.Counter()
     cb_cache = {}
@@ -815,13 +1139,31 @@ def cmd_extract(args):
         status = StatusWriter(args.progress_file)
         status("parse", 0, force=True)
 
-    track = InputBytes() if status is not None else None
-    for _, s1, s2 in fastq_pairs(r1_path, r2_path, limit=args.max_reads, track=track):
+    track = None
+    if bam_path:
+        source = bam_records(bam_path, limit=args.max_reads,
+                             all_reads=args.bam_all_reads, fail=fail)
+        unit = "reads"
+    else:
+        track = InputBytes() if status is not None else None
+        source = fastq_pairs(r1_path, r2_path, limit=args.max_reads, track=track)
+        unit = "pairs"
+    for _, s1, s2 in source:
         n += 1
-        if n % 2_000_000 == 0:
-            log(f"  {n:,} pairs  ({n / max(time.time() - t0, 1e-9):,.0f}/s)  kept {kept:,}")
+        # bam_records drops untagged reads before yielding them, so n counts only what reached
+        # the parser. Progress has to be measured against records SEEN, or both the log line and
+        # the bar stop a quarter short of the total the header announced and look stuck.
+        seen = (n + fail["bam_no_corrected_cell_barcode"] + fail["bam_no_corrected_umi"]
+                if bam_path else n)
+        if seen >= next_log:
+            # a threshold, not a modulus: seen can jump by more than one per iteration, because
+            # the untagged reads between two yielded ones all land in the same step
+            next_log += 2_000_000
+            log(f"  {seen:,} {unit}  ({seen / max(time.time() - t0, 1e-9):,.0f}/s)  "
+                f"kept {kept:,}")
         if status is not None and n % 50_000 == 0:
-            status("parse", n, kept=kept, **_parse_progress(n, track, args.max_reads))
+            status("parse", seen, kept=kept,
+                   **_parse_progress(seen, track, args.max_reads, total=bam_total))
         if len(s1) < cb_len + umi_len:
             fail["r1_too_short"] += 1
             continue
@@ -846,7 +1188,11 @@ def cmd_extract(args):
         orient_n[orient] += 1
         kept += 1
 
-    log(f"parsed {n:,} pairs in {time.time() - t0:.0f}s; {kept:,} usable "
+    if bam_path:
+        # bam_records drops untagged reads before yielding, so they never reached n; add them
+        # back, or the failure counts no longer sum to the reads read
+        n += fail["bam_no_corrected_cell_barcode"] + fail["bam_no_corrected_umi"]
+    log(f"parsed {n:,} {unit} in {time.time() - t0:.0f}s; {kept:,} usable "
         f"({100.0 * kept / max(n, 1):.2f}%)")
 
     # de novo barcodes carry sequencing error; whitelisted ones are already resolved
@@ -871,7 +1217,7 @@ def cmd_extract(args):
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
     long_path = args.out + ".cb_clone_umi.tsv"
-    rows = 0
+    rows = tot_umi = tot_read = 0
     with open(long_path, "w", encoding="utf-8") as fh:
         fh.write("cell_barcode\tclone_barcode\tn_umi\tn_read\n")
         for k, ((cb, b), umis) in enumerate(sorted(counter.items(),
@@ -883,10 +1229,23 @@ def cmd_extract(args):
                 continue
             fh.write(f"{cb}\t{b}\t{nu}\t{reads[(cb, b)]}\n")
             rows += 1
+            # molecules and reads as written, after collapsing and after the min-UMI filter:
+            # saturation is a property of the table the user goes on to use
+            tot_umi += nu
+            tot_read += reads[(cb, b)]
 
+    sat = saturation(tot_read, tot_umi, subsample=bool(args.max_reads))
+    if sat and sat.get("headroom_x"):
+        log(f"barcode library: {sat['reads_per_observed_umi']:.2f} reads per molecule, "
+            f"{100 * sat['detected_fraction']:.0f}% of molecules seen, {sat['headroom_x']:.2f}x "
+            f"left in it at infinite depth")
+    elif sat:
+        log(f"barcode library: {sat['reads_per_observed_umi']:.2f} reads per molecule -- "
+            f"{sat['note']}")
     qc = {
         "construct": args.construct,
         "r1": r1_path, "r2": r2_path,
+        "bam": bam_path,
         "read_pairs": n, "usable_pairs": kept,
         "usable_fraction": round(kept / max(n, 1), 5),
         "failures": dict(fail.most_common()),
@@ -894,9 +1253,12 @@ def cmd_extract(args):
         "cells_with_signal": len({cb for cb, _ in counter}),
         "distinct_clone_barcodes": len({b for _, b in counter}),
         "rows_written": rows,
-        "params": {k: getattr(args, k) for k in
-                   ("cb_len", "umi_len", "anchor_mismatch", "no_3p_check",
-                    "merge_ratio", "collapse_umis", "min_umi_per_pair")},
+        "saturation": sat,
+        "params": dict({k: getattr(args, k) for k in
+                        ("anchor_mismatch", "no_3p_check", "merge_ratio", "collapse_umis",
+                         "min_umi_per_pair", "max_reads")},
+                       cb_len=cb_len, umi_len=umi_len,
+                       bam_all_reads=bool(getattr(args, "bam_all_reads", False))),
     }
     with open(args.out + ".extract_qc.json", "w", encoding="utf-8") as fh:
         json.dump(qc, fh, indent=2)
@@ -905,7 +1267,7 @@ def cmd_extract(args):
                       cells=qc.get("cells_with_signal"), counts_path=long_path)
 
     return finish_extract(args.out, long_path, qc, rows,
-                          qc["usable_fraction"], qc["failures"])
+                          qc["usable_fraction"], qc["failures"], bam=bam_path)
 
 
 # --------------------------------------------------------------------------
@@ -1262,12 +1624,19 @@ def iter_ont_reads(paths, limit=None, track=None):
             close_reads(fh, proc, f, exhausted)
 
 
-def _parse_progress(n, track, limit):
+def _parse_progress(n, track, limit, total=None):
     """Progress fields for the parse stage: the share of the input read and the implied total.
 
     The total is an estimate (reads so far divided by the share of bytes consumed) and is
     reported as one, so the app can say "about"; a --max-reads cap below it is the exact total.
+    A BAM passes `total` instead: the index knows the record count exactly, and the byte trick
+    cannot see it anyway, because samtools reads the file on a descriptor this process never
+    opened.
     """
+    if total:
+        out = {"input_fraction": round(min(n / total, 1.0), 4),
+               "total": min(limit, total) if limit else total}
+        return out
     frac = track.fraction() if track is not None else None
     out = {"input_fraction": round(frac, 4) if frac is not None else None}
     est = round(n / frac) if frac else None
@@ -1919,8 +2288,13 @@ def main():
         s.add_argument("--anchor-mismatch", type=int, default=2,
                        help="substitutions tolerated in a constant anchor (default 2)")
 
-    s = sub.add_parser("scan", help="diagnose a FASTQ pair before running the pipeline")
+    s = sub.add_parser("scan",
+                       help="diagnose a FASTQ pair or Cell Ranger BAM before the pipeline")
     io_args(s)
+    s.add_argument("--bam", help="scan a Cell Ranger BAM instead of a FASTQ pair (see "
+                                 "`scorer extract --bam`)")
+    s.add_argument("--bam-all-reads", action="store_true",
+                   help="with --bam, scan every alignment rather than the unplaced section only")
     s.add_argument("-n", type=int, default=200_000, help="read pairs to sample (default 200k)")
     s.add_argument("--top", type=int, default=15, help="top barcodes to list (default 15)")
     s.add_argument("--min-pct", type=float, default=1.0,
@@ -1928,8 +2302,20 @@ def main():
     s.add_argument("--json", help="also write the scan report as JSON to this path")
     s.set_defaults(func=cmd_scan)
 
-    s = sub.add_parser("extract", help="FASTQ pair -> per-(cell, clone) UMI counts")
+    s = sub.add_parser("extract",
+                       help="FASTQ pair or Cell Ranger BAM -> per-(cell, clone) UMI counts")
     io_args(s)
+    s.add_argument("--bam",
+                   help="read a Cell Ranger possorted_genome_bam.bam instead of a FASTQ pair: "
+                        "transgene reads align to no reference, so they sit unplaced in the GEX "
+                        "BAM with CB/UB already corrected. Needs samtools and the .bai. For a "
+                        "multiplexed `cellranger multi` run point this at "
+                        "unassigned_alignments.bam instead")
+    s.add_argument("--bam-all-reads", action="store_true",
+                   help="with --bam, scan every alignment rather than only the unplaced "
+                        "section, for the few barcode reads that happen to align somewhere "
+                        "(0.005%% of them in the library this was measured on). Slower by the "
+                        "size of the BAM, and needs no index")
     s.add_argument("--construct", required=True, help="sCORE or FlexTrack")
     s.add_argument("--out", required=True, help="output prefix")
     s.add_argument("--cell-whitelist",
@@ -1937,7 +2323,8 @@ def main():
     s.add_argument("--cb-len", type=int, default=16, help="cell barcode length (default 16)")
     s.add_argument("--umi-len", type=int, default=12,
                    help="UMI length: 12 for 10x v3/5', 10 for 3' v2 (default 12)")
-    s.add_argument("--max-reads", type=int, help="stop after N pairs (testing)")
+    s.add_argument("--max-reads", type=int,
+                   help="stop after N read pairs, or N BAM records with --bam (testing)")
     s.add_argument("--min-bc-len", type=int,
                    help="accept a truncated clone barcode down to this length")
     s.add_argument("--no-3p-check", action="store_true",

@@ -310,13 +310,33 @@ def path_field(label, cfg_key, want="any", exts=None, caption=None, default=None
     return value
 
 
+def bam_index_of(bam):
+    """The index samtools would use for a region query, or None.
+
+    Both layouts htslib looks for, and .csi as well as .bai: a reference with a contig over
+    512 Mbp can only be indexed as CSI, and refusing those sent the user to run a command that
+    would not have helped.
+    """
+    stem = bam[:-4] if bam.lower().endswith(".bam") else bam
+    for cand in (bam + ".bai", bam + ".csi", stem + ".bai", stem + ".csi"):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
 def detect_platform(path):
     """('illumina', (r1, r2)) for a folder holding one _R1 and one _R2 FASTQ, else ('ont', None).
 
     Uses the CLI's own pairing rule, so what the app detects is exactly what `extract` would
     accept. Anything else, a single file or a folder of chunks, is read as Nanopore.
+
+    A .bam is its own case and has to be caught here, because a single file of any name reads
+    as one Nanopore chunk otherwise: the app would hand a Cell Ranger BAM to `ont-extract` and
+    report an empty library rather than saying it was the wrong tool.
     """
     p = Path(path).expanduser()
+    if p.is_file() and p.suffix.lower() == ".bam":
+        return "bam", (str(p),)
     if p.is_dir():
         from scorer.cli import find_fastqs as pair_fastqs
         try:
@@ -327,7 +347,8 @@ def detect_platform(path):
 
 
 PLATFORM_LABEL = {"ont": "Nanopore: single long reads",
-                  "illumina": "Illumina: paired R1 and R2"}
+                  "illumina": "Illumina: paired R1 and R2",
+                  "bam": "Cell Ranger BAM: unplaced transgene reads"}
 
 
 @st.cache_data(show_spinner=False)
@@ -339,6 +360,20 @@ def cached_scan_illumina(pair, mtimes, construct_json, n):
         out = Path(td) / "scan.json"
         rc, so, se = run_cli(["scan", "--r1", pair[0], "--r2", pair[1],
                               "--constructs", str(cpath), "-n", str(n), "--json", str(out)])
+        if rc != 0 or not out.exists():
+            return None, se or so
+        return json.loads(out.read_text()), so
+
+
+@st.cache_data(show_spinner=False)
+def cached_scan_bam(bam, mtimes, construct_json, n):
+    """Subsample scan of a Cell Ranger BAM's unplaced section; same caching rule as the others."""
+    with tempfile.TemporaryDirectory() as td:
+        cpath = Path(td) / "constructs.json"
+        cpath.write_text(construct_json)
+        out = Path(td) / "scan.json"
+        rc, so, se = run_cli(["scan", "--bam", bam, "--constructs", str(cpath),
+                              "-n", str(n), "--json", str(out)])
         if rc != 0 or not out.exists():
             return None, se or so
         return json.loads(out.read_text()), so
@@ -376,7 +411,9 @@ def cached_chemistry(paths, mtimes, construct_json, wl_dir, n, platform="ont"):
         cpath.write_text(construct_json)
         name = next(iter(json.loads(construct_json)))
         out = Path(td) / "x"
-        if platform == "illumina":
+        if platform == "bam":
+            cmd = ["extract", "--bam", paths[0]]
+        elif platform == "illumina":
             # no --cell-whitelist: extract then keeps cell barcodes as read, uncorrected
             cmd = ["extract", "--r1", paths[0], "--r2", paths[1]]
         else:
@@ -413,7 +450,7 @@ def cached_chemistry(paths, mtimes, construct_json, wl_dir, n, platform="ont"):
 
 # what each extraction stage is called on the Run tab, and what its progress counts
 STAGES = {
-    "parse": ("reading the FASTQ files", "reads"),
+    "parse": ("reading the input", "reads"),
     "correct": ("correcting cell barcodes", "reads with both barcodes"),
     "rescue": ("clone-informed rescue of uncorrected barcodes", "reads"),
     "merge": ("merging clone barcodes that differ by sequencing error", "clone barcodes"),
@@ -452,16 +489,42 @@ tab_in, tab_scan, tab_run, tab_merge = st.tabs(
 with tab_in:
     c = cfg()
     st.subheader("Reads")
-    st.caption("Point at a file or a directory (FASTQs). "
-               "Nothing will be uploaded.")
+    st.caption("Point at a file or a directory (FASTQs), or at a Cell Ranger "
+               "possorted_genome_bam.bam. Nothing will be uploaded.")
     c["reads_path"] = path_field(
-        "FASTQ file or directory", "reads_path", want="any",
-        exts=(".fastq", ".fq", ".gz", ".bgz"),
+        "FASTQ file or directory, or a Cell Ranger BAM", "reads_path", want="any",
+        exts=(".fastq", ".fq", ".gz", ".bgz", ".bam"),
         caption="A directory is read recursively; a single file is read on its own.")
-    if c.get("reads_path"):
+    if c.get("reads_path") and detect_platform(c["reads_path"])[0] == "bam":
+        # The BAM path skips FASTQ discovery entirely: there is one file, and what matters
+        # about it is whether samtools can reach its unplaced section.
+        bam = str(Path(c["reads_path"]).expanduser())
+        c["platform"], c["reads"] = "bam", [bam]
+        size = os.path.getsize(bam) / 1e9
+        if shutil.which("samtools") is None:
+            st.error("A BAM needs samtools on the PATH "
+                     "(conda install -c bioconda samtools, or brew install samtools). "
+                     "Nothing else in scorer requires it.")
+            c.pop("reads", None)
+        elif not bam_index_of(bam):
+            st.error(f"No index beside this BAM. Run `samtools index {bam}` first: the "
+                     "unplaced section is read through the index.")
+            c.pop("reads", None)
+        else:
+            st.success(f"Cell Ranger BAM, {size:.1f} GB")
+            st.caption("Transgene reads align to no reference genome, so they sit unplaced at "
+                       "the end of this file with the cell barcode and UMI Cell Ranger already "
+                       "corrected. Only that section is read. In a multiplexed `cellranger "
+                       "multi` run they are in unassigned_alignments.bam instead.")
+    elif c.get("reads_path"):
         found = find_fastqs(c["reads_path"])
         if not found:
             st.error("No .fastq/.fq files found there.")
+            # and clear the input: without this the previous one stays live, so the Scan and Run
+            # tabs keep working on a file the Input tab is no longer showing. Harmless while that
+            # could only be an older FASTQ set; now it can be a BAM from another sample.
+            c.pop("reads", None)
+            c.pop("platform", None)
         else:
             size = sum(f.stat().st_size for f in found)
             st.success(f"{len(found)} file(s), {size / 1e9:.2f} GB")
@@ -526,9 +589,20 @@ with tab_in:
 
     st.divider()
     st.subheader("Cell barcode / UMI")
-    chem = st.radio("Layout", ["10x v3 / 5′ v2 (16 + 12)", "10x 3′ v2 (16 + 10)",
-                               "Custom"], horizontal=True)
-    if chem.startswith("10x v3"):
+    if c.get("platform") == "bam":
+        # extract --bam takes the lengths from the CB and UB tags, so offering a choice here
+        # would be offering a control with no effect
+        c["cb_len"], c["umi_len"] = 16, 12
+        st.caption("Taken from the BAM's own CB and UB tags: Cell Ranger wrote them at the "
+                   "lengths of the chemistry it detected, and a guess here could only split or "
+                   "merge molecules.")
+        chem = "10x v3 / 5′ v2 (16 + 12)"
+    else:
+        chem = st.radio("Layout", ["10x v3 / 5′ v2 (16 + 12)", "10x 3′ v2 (16 + 10)",
+                                   "Custom"], horizontal=True)
+    if c.get("platform") == "bam":
+        pass
+    elif chem.startswith("10x v3"):
         c["cb_len"], c["umi_len"] = 16, 12
     elif chem.startswith("10x 3′ v2"):
         c["cb_len"], c["umi_len"] = 16, 10
@@ -559,13 +633,18 @@ with tab_scan:
                    "clone barcode and a cell barcode. Nothing is written.")
         n = st.slider("Reads to sample", 5_000, 200_000, 50_000, step=5_000)
         mt = tuple(os.path.getmtime(p) for p in c["reads"][:20])
-        illumina = c.get("platform") == "illumina"
+        bam = c.get("platform") == "bam"
+        # a BAM is read by the short-read parser, so everything below that asks "is this the
+        # paired path" has to say yes for it too
+        illumina = c.get("platform") in ("illumina", "bam")
         first = os.path.basename(c["reads"][0])
         scan_note.info(f"Scanning the first {n:,} reads of {first}… "
                        "Results appear on the **2 · Scan** tab.", icon="⏳")
         t_scan = time.time()
         with st.status(f"Scanning the first {n:,} reads of {first}…", expanded=False) as box:
-            if illumina:
+            if bam:
+                rep, err = cached_scan_bam(c["reads"][0], mt, c["construct_json"], n)
+            elif illumina:
                 rep, err = cached_scan_illumina(tuple(c["reads"]), mt, c["construct_json"], n)
             else:
                 rep, err = cached_scan(tuple(c["reads"]), mt, c["construct_json"],
@@ -590,22 +669,34 @@ with tab_scan:
                    or next(iter(rep["constructs"].values())))
             pairs = rep["read_pairs_scanned"]
             hit = stt["anchor_r2_forward"] + stt["anchor_r2_revcomp"]
+            # a BAM record is one read with no R1/R2 split; the CLI says "reads sampled" for the
+            # same scan, and labelling these "pairs" overstates the library twofold
+            unit = "reads" if bam else "read pairs"
+            cdna = "the cDNA read" if bam else "R2"
             a, b, d = st.columns(3)
-            a.metric("read pairs scanned", f"{pairs:,}")
+            a.metric(f"{unit} scanned", f"{pairs:,}")
             b.metric("clone barcode found", f"{100 * hit / max(pairs, 1):.1f}%",
-                     help="5′ anchor found in R2, in either orientation")
+                     help=f"5′ anchor found in {cdna}, in either orientation")
             d.metric("distinct clone barcodes", f"{stt['distinct_clone_barcodes']:,}")
             if stt["anchor_r2_revcomp"] > stt["anchor_r2_forward"]:
-                st.warning("Most anchors were found reverse-complemented in R2. Check the "
-                           "read layout: the clone barcode is expected to read forward in R2.")
+                st.warning(
+                    "Most anchors were found reverse-complemented. The vector transcript runs "
+                    "the other way round in this library; the barcode is still read from the "
+                    "anchor, so this is information, not a fault to fix."
+                    if bam else
+                    "Most anchors were found reverse-complemented in R2. Check the "
+                    "read layout: the clone barcode is expected to read forward in R2.")
             g1, g2 = st.columns(2)
             g1.pyplot(plots.read_length_hist(rep))
             offs = sorted(stt.get("anchor_offsets", {}).items(), key=lambda kv: -kv[1])[:5]
-            g2.caption("Where the 5′ anchor starts in R2. One dominant position is expected; "
-                       "the barcode is read from the anchor, so a shifted primer does not "
-                       "shift the barcode.")
-            g2.dataframe({"position in R2": [int(k) for k, _ in offs],
-                          "read pairs": [v for _, v in offs]}, width="stretch")
+            g2.caption(f"Where the 5′ anchor starts in {cdna}. "
+                       + ("A spread of positions is normal here: these are gene-expression "
+                          "reads, which start wherever the fragment did."
+                          if bam else
+                          "One dominant position is expected; the barcode is read from the "
+                          "anchor, so a shifted primer does not shift the barcode."))
+            g2.dataframe({f"position in {cdna}": [int(k) for k, _ in offs],
+                          unit: [v for _, v in offs]}, width="stretch")
             st.caption("Top clone barcodes")
             st.dataframe({"barcode": [b for b, _ in stt["top_clone_barcodes"]],
                           "reads": [v for _, v in stt["top_clone_barcodes"]]},
@@ -655,7 +746,8 @@ with tab_run:
                          caption="Pick a directory, then add the stem for the file names.")
         wl = (os.path.join(c["wl_dir"], c["whitelist"])
               if c.get("whitelist") and c["whitelist"] != "(none)" else None)
-        illumina = c.get("platform") == "illumina"
+        bam = c.get("platform") == "bam"
+        illumina = c.get("platform") in ("illumina", "bam")
         extra = []            # only settings that differ from the recommended defaults
         with st.expander("Error correction · the defaults are the recommended settings"):
             st.caption("Change these only for a reason. Each one says what was measured "
@@ -717,15 +809,27 @@ with tab_run:
         cpath = APP_DIR / "constructs_current.json"
         cpath.parent.mkdir(parents=True, exist_ok=True)
         cpath.write_text(c["construct_json"], encoding="utf-8")
-        if illumina:
+        if bam:
+            args = ["extract", "--bam", c["reads"][0]]
+        elif illumina:
             args = ["extract", "--r1", c["reads"][0], "--r2", c["reads"][1]]
         else:
             args = ["ont-extract", *c["reads"]]
         args += ["--construct", c["construct"], "--constructs", str(cpath),
-                 "--out", out or "out", "--cb-len", str(c["cb_len"]),
-                 "--umi-len", str(c["umi_len"])]
+                 "--out", out or "out"]
+        if not bam:
+            # on the BAM path the lengths come from the CB and UB tags, because Cell Ranger
+            # wrote them at the lengths of the chemistry it detected; passing these would only
+            # be overridden and logged
+            args += ["--cb-len", str(c["cb_len"]), "--umi-len", str(c["umi_len"])]
         if wl:
             args += ["--cell-whitelist", wl]
+            if bam:
+                st.caption("The BAM's cell barcodes are already corrected by Cell Ranger, so "
+                           "this whitelist can only keep them, drop them or rewrite them. Use "
+                           "the list that matches this run's chemistry, or none: a mismatched "
+                           "one discards most reads and renames the survivors, and the counts "
+                           "table then no longer lines up with the GEX object.")
         if informed:
             args += ["--clone-informed-cb"]
         args += extra
