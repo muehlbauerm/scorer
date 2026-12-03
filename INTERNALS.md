@@ -6,6 +6,23 @@ that cost something to get right, and the number that justified it.
 
 ---
 
+## Where the code lives
+
+| | |
+|---|---|
+| `scorer/cli.py` | all nine subcommands: `scan`, `extract`, `assign`, `report`, `spatial`, `attach`, `app`, `ont-scan`, `ont-extract`. `scan` and `extract` take either a FASTQ pair or a Cell Ranger BAM |
+| `scorer/ont.py` | long-read parsing: seeded indel-tolerant anchors, edit-distance barcode correction |
+| `scorer/ambient.py` | the beta-binomial ambient model behind `assign --method ambient` |
+| `scorer/spatial.py` | Visium spot mapping and its three statistical tests |
+| `scorer/plots.py` | every figure drawn by `report`, `spatial` and the app |
+| `scorer/app.py`, `scorer/jobs.py` | the app, and the subprocess job runner behind it |
+| `scorer/constructs.json` | the construct definitions: anchors, barcode length and optional whitelist, one entry per construct. Plain JSON, so you can write your own and pass it with `--constructs` (see [Using your own construct](README.md#using-your-own-construct)) |
+| `scorer/refs/flanks.fa` | the sequence around each bundled construct's barcode (dial-out primer to 220 nt past the barcode, barcode masked as N), read by `simulate.py` |
+| `simulate.py`, `validate.py`, `test_all.sh` | end-to-end validation; `simulate.py` takes `--constructs` so you can test your own |
+| `test_scale.py`, `test_ambient.py`, `tests/test_suite.py` | invariants that only break at scale, the ambient caller, and the bash-free runner for CI and Windows |
+
+---
+
 ## Error correction
 
 - **Cell barcode**: exact match to the whitelist passed with `--cell-whitelist`, else the
@@ -26,12 +43,33 @@ that cost something to get right, and the number that justified it.
 - **Anchors**: up to `--anchor-mismatch` substitutions (default 2), no indels. Allowing
   indels would let a match slide the barcode window by a base. A short anchor matched this
   loosely also hits random sequence and invents clones out of it, which sets a floor on how
-  rare a barcode can be and still be found: see [Using your own construct](#using-your-own-construct).
+  rare a barcode can be and still be found: see [Using your own construct](README.md#using-your-own-construct).
 
 The long-read path tolerates indels throughout. Anchors are found by seeded fuzzy
 alignment, the whitelist near match allows about 12% of the barcode length in edits and
 takes the strictly closest hit, and the degenerate merge works on edit distance up to
 `--clone-max-dist` (default 1), repeating until nothing more folds.
+
+
+### What extraction counts as a failure
+
+Every read that does not reach the counts table is booked under the first step it failed, and
+the counters in `*.extract_qc.json` sum to the reads read.
+
+| failure | the read |
+|---|---|
+| `no_up_anchor` | holds no clone-barcode site (off-target product, primer dimer or plain cDNA) |
+| `no_down_anchor`, `bad_3p_anchor` | lacks the down-anchor after the barcode |
+| `bad_barcode_span`, `read_too_short` | has a clone barcode of the wrong length, or ends inside it |
+| `n_in_barcode`, `n_in_umi` | has an N in the clone barcode or UMI |
+| `no_read1`, `no_polyt`, `bad_segment_len`, `r1_too_short` | lacks a complete cell barcode and UMI |
+| `cell_bc_not_in_whitelist`, `cell_bc_uncorrectable` | has a cell barcode that matches no 10x barcode after correction |
+| `clone_bc_unmatched` | has a clone barcode absent from the construct's whitelist (whitelisted constructs only) |
+| `bam_no_corrected_cell_barcode`, `bam_no_corrected_umi` | carries no `CB` or no `UB` tag, so Cell Ranger declined to correct it (`--bam` only) |
+
+On the 10-cycle sCORE Nanopore library, 407,200 of 1,969,426 reads (20.7%) carried both
+barcodes; 1,429,045 (72.6%) lacked the up-anchor and 24,289 (1.2%) had an uncorrectable cell
+barcode.
 
 ---
 
@@ -272,6 +310,109 @@ gel-bead oligo carries only the partial sequence; the rest is added by an enrich
 library-prep primer, so a longer anchor rejects every unenriched cDNA read for lacking a
 sequence it never had. The 22-mer is the 3′ end of the longer form, so it still matches
 enriched reads.
+
+---
+
+
+## The two bundled constructs
+
+They are bundled because they are the two kinds the code distinguishes, a degenerate barcode
+and a known set given as a whitelist, and because `simulate.py` builds its test libraries
+from their flanks.
+
+| | sCORE | FlexTrack |
+|---|---|---|
+| barcode | random **N9**, 262,144 possible | **150 nt**, one per plasmid |
+| whitelist | none, discovered de novo | 12 entries |
+| 5′ anchor | `GATCCGTCGAGGGCCGCAGC` | `CGCCCCACGACCCGCAGGGCCCAGC` |
+| 3′ anchor | `ACCTTTAAGACC` | `TGCATCGATAAAATAAAAGATTTTA` |
+| barcode start in R2 | nt **31** | nt **63** |
+
+sCORE's flanks are identical in its GFP and tdTomato vectors, so one parser covers clones
+from either. Both of its anchors are single-copy in those vectors and absent from the
+FlexTrack vectors, so the two constructs can be scanned together, and both are required,
+which pins the 9 nt window exactly (a 1 nt slip in a 9-mer is silent).
+
+FlexTrack's tag is longer than a read. With a 90 nt R2 only 28 of the 150 nt are readable,
+and 5 nt already separate the 12 entries, so 28 is enough and the pipeline matches on the
+prefix; a 150 nt R2 gives 88 nt. `scan` reports how much is readable and the offsets it finds
+in your own reads.
+
+---
+
+
+## Ambient against dominance on a real library
+
+Both tests were run on the same 30-cycle enrichment PCR sequenced on Nanopore. The
+assignment rate against cell depth is what separates them:
+
+| depth (UMIs) | cells | `dominance` | `ambient` |
+|---|---|---|---|
+| 3-4 | 13,922 | 34.3% | 0.9% |
+| 5-9 | 15,721 | 24.4% | 5.8% |
+| 10-29 | 35,906 | 8.7% | 10.5% |
+| 30-99 | 33,538 | 1.2% | 17.5% |
+| ≥100 | 4,517 | **0.1%** | **25.7%** |
+
+Dominance falls as cells get deeper because every droplet carries free-floating barcode
+transcript, so a cell's profile converges on the ambient profile the more it is sequenced.
+The two methods called a similar number of cells (12,136 against 11,824) and largely
+*different* cells. Dominance gave 76 distinct clones, with 96.2% of its calls going to the
+single most abundant ambient clone, at a median called depth of 6 UMIs; ambient gave 560
+distinct clones, the top one taking 8.9% of calls, at a median called depth of 34.
+
+Majority is worse still on a library like this one. It called 575 of 1,403 mouse host cells
+(41%), which cannot carry the barcode, and 19,745 of its 25,660 calls (77%) fell on barcodes
+that are not cells; ambient called 33 of 1,403 mouse cells (2.4%).
+
+**How the ambient test works.** The background profile is pooled from droplets at or below
+`--ambient-max-umi` UMIs (default 3, widened automatically if they hold too few UMIs to
+estimate the rarer clones), which keeps the cells under test out of their own null. Each
+(cell, clone) pair then gets a one-sided beta-binomial tail probability, with the dispersion
+fit on those same shallow droplets, and the p-values are BH-adjusted across every pair in the
+library. A pair counts as enriched only if it clears both `--fdr` (default 0.01) and
+`--min-umi` (default 3). A `top_q` column carries the best q-value per cell.
+
+**Its limitation.** A clone that makes up most of the ambient pool needs a large excess
+before it can be called. In the library above, one clone was 64% of the ambient pool, so
+cells carrying it were harder to detect than cells carrying a rare clone. `assign` warns when
+one clone is 50% or more of the background; such a clone can rise at most 1/share times above
+it, so dominance or majority calls of it are indistinguishable from droplets holding only
+background.
+
+---
+
+
+## Spatial maps and their nulls
+
+**`assign` is not part of the Visium path.** Its enrichment test needs counts, and in an
+unenriched Visium library nearly every detected spot holds exactly one UMI. For
+`count == total == 1` the beta-binomial tail is `P(X >= 1) = p` exactly, for any dispersion:
+the p-value collapses to the clone's ambient frequency, identical at every spot carrying that
+clone. `scorer spatial` therefore reads the counts table directly.
+
+Spots vary ~25-fold in sequencing depth, so detections concentrate in deep spots for
+technical reasons, and all three tests in `<out>.spatial_qc.json` exist to separate that from
+biology.
+
+- **`intissue_enrichment`**: detections in- against off-tissue, tested against a spot-count
+  null. That null is anticonservative, because off-tissue spots capture less RNA, so
+  *failing* it is decisive and *passing* it is weak.
+- **`depth_glm`**: Poisson slope of detections on log depth. If the CI covers 1, the map is
+  consistent with being a redraw of the depth map, and the command says so in its output.
+  Check this before using the maps for anything.
+- **`clone_clustering`**: mean pairwise distance per clone against a null that permutes clone
+  labels across the *detected* spots, with BH q-values across the clones tested. Conditioning
+  on the observed detection pattern absorbs depth bias and tissue geometry into the null.
+  Clones below `--min-clone-spots` (default 5) are not tested.
+
+Figures: detection map, clone map (clones below `--min-clone-spots` pooled as `other`),
+detection against depth, a depth-normalised binned density, and the clustering result. The
+density is binned rather than a KDE, because at a few hundred points the shape follows the
+bandwidth; it needs pixel coordinates, so it appears only on the `--h5ad` route.
+
+A 55 µm spot covers 1-10 cells, so two clones at one spot is expected and is not called a
+multiplet.
 
 ---
 
